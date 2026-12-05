@@ -6,9 +6,9 @@
   <date>2026-11-30</date>
   <maintainer email="you@example.com">Your Name</maintainer>
   <license file="LICENSE">LGPL-2.1-or-later</license>
-  <url type="repository" branch="main">https://github.com/YOUR-USER/ElmerMachine</url>
-  <url type="bugtracker">https://github.com/YOUR-USER/ElmerMachine/issues</url>
-  <url type="readme">https://github.com/YOUR-USER/ElmerMachine/blob/main/README.md</url>
+  <url type="repository" branch="main">https://github.com/djlmalik1900/ElmerMachine</url>
+  <url type="bugtracker">https://github.com/djlmalik1900/ElmerMachine/issues</url>
+  <url type="readme">https://github.com/djlmalik1900/ElmerMachine/blob/main/README.md</url>
   <icon>Resources/icons/ElmerMachine.svg</icon>
   <content>
     <workbench>
