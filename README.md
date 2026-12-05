@@ -1,20 +1,51 @@
-# Elmer Machine (FreeCAD workbench)
+# Elmer FEM Workbench for FreeCAD
 
-Tools to build electrical-machine models for **Elmer FEM** in FreeCAD:
-geometry, entities, materials, magnets, excitation, boundary conditions,
-motion, solver settings, mesh (Gmsh + ElmerGrid), `case.sif` writer/runner
-(OpenMP threads or MPI) and circuit plots.
+This workbench is designed to facilitate the modeling and preparation of electromagnetic simulations of electrical machines using the Finite Element Method (FEM).
 
-Three toolbars (and the menu *Elmer Machine*), in the order of the work:
+Integrating **FreeCAD, Gmsh, and Elmer FEM**, it provides a collection of tools and macros to simplify the simulation workflow, from geometry design to mesh generation and solver configuration.
 
-| Toolbar | Tools |
-|---|---|
-| Elmer Geometry | Machine geometry 2D, Machine geometry 3D, Winding designer, Sketch to faces, Extract one pole 2D / 3D |
-| Elmer Setup | Entities, Materials, Magnets, Excitation, Boundary conditions, Motion, Solver settings |
-| Elmer Solve | Mesh generator, Write case and run, Plot results |
+The workbench includes geometry templates for rotating electrical machines, allowing users to create and customize machine geometries by defining their main dimensions and parameters. It also provides tools for preparing simulation models, including material assignment, magnet definition, winding configuration, excitation settings, boundary conditions, and motion setup.
 
-The tools are the original macros, unchanged, in the folder `macros/`
-(each can still be run alone from *Macro > Macros*).
+By automating repetitive modeling and simulation preparation tasks, the workbench aims to make electromagnetic analysis of electrical machines more accessible, efficient, and organized.
+
+## Main Features
+
+- **Geometry Design:** Parametric 2D and 3D geometry creation tools.
+- **Machine Templates:** Configurable geometry templates for rotating electrical machines.
+- **Geometry Preparation:** Tools for building and organizing simulation faces and regions.
+- **Mesh Generation:** Integration with Gmsh for finite element mesh generation.
+- **Material Definition:** Assignment and configuration of electromagnetic materials.
+- **Magnet Configuration:** Definition of permanent magnet properties and magnetization.
+- **Winding Configuration:** Setup of machine windings and coil arrangements.
+- **Excitation Setup:** Configuration of electrical excitations.
+- **Boundary Conditions:** Definition of electromagnetic boundary conditions and symmetry.
+- **Motion Setup:** Preparation of rotating machine motion and associated interfaces.
+- **Solver Configuration:** Preparation of Elmer FEM solver settings.
+- **Post-processing:** Tools for running simulations and visualizing results.
+
+The objective is to provide an integrated environment for preparing electrical machine models and performing electromagnetic FEM simulations within the FreeCAD ecosystem.
+
+## Screenshots
+
+### Workbench Interface
+![Workbench](Screenshots/Workbench.png)
+
+### Electrical Machine Geometry
+![Machine Geometry](Screenshots/MachineTemplate.png)
+![3D Machine Geometry](Screenshots/Geometry3D.png)
+
+### Mesh with Gmsh and ElmerGrid
+![Geometry Mesh](Screenshots/MeshGenerator.png)
+### Electromagnetic Simulation
+![Simulation](Screenshots/Simulation.png)
+
+Demonstration
+
+Watch the following video to see the Elmer FEM Workbench in action:
+
+▶️ Watch the demonstration on YouTube
+
+The video demonstrates an example workflow, from electrical machine geometry creation to mesh generation, simulation setup, and result visualization.
 
 ## Install
 
@@ -22,7 +53,7 @@ The tools are the original macros, unchanged, in the folder `macros/`
   or add the repository URL under *Addon manager options > Custom repositories*
   (branch `main`).
 * **By hand**: copy the folder `ElmerMachine` into the `Mod` folder of FreeCAD
-  (*Linux* `~/.local/share/FreeCAD/Mod`, check with `App.getUserAppDataDir()`)
+  (*Win* "c/programm/FreeCAD/Mod", *Linux* `~/.local/share/FreeCAD/Mod`, check with `App.getUserAppDataDir()`)
   and restart FreeCAD. Select the workbench **Elmer Machine**.
 
 ## Requirements
@@ -31,10 +62,31 @@ FreeCAD 1.0 or newer (FreeCAD 1.0 uses Qt 5: the workbench maps `PySide6` to PyS
 Gmsh, ElmerGrid, ElmerSolver (for MPI runs: Elmer built with `-DWITH_MPI=ON`
 and OpenMPI). The plot tool uses matplotlib and numpy (included in FreeCAD).
 
-## Notes
+## Supported Platforms
 
-* Settings are saved in the FreeCAD document (entities, materials, ...) and in
-  the user parameters, as before.
-* Keep the image files of the templates (`stator_<template>.png`,
-  `rotor_<template>.png`, `S_Slots/`, `R_Slots/`) next to your templates; they
-  are not part of this repository.
+- Linux
+- Windows
+
+Tested with FreeCAD 1.1.4 and newer.
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+See the [LICENSE](LICENSE) file for details.
+
+## Disclaimer
+
+This software is provided "as is", without warranty of any kind.
+Users are responsible for validating their simulation models,
+results, and engineering calculations.
+
+## Contact
+
+For questions, bug reports, suggestions, or contributions related to this project, feel free to get in touch.
+
+- **GitHub Issues:** For reporting bugs, requesting features, or discussing technical problems.
+- **Contributions:** Contributions, improvements, and suggestions are welcome.
+
+**Author:** A. Djebli 
+**GitHub:** https://github.com/djlmalik1900
