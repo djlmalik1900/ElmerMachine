@@ -1,6 +1,6 @@
 # Elmer FEM Workbench for FreeCAD
 
-This workbench is designed to facilitate the modeling and preparation of electromagnetic simulations of electrical machines using the Finite Element Method (FEM).
+This workbench is designed to facilitate the modeling and preparation of electromagnetic simulations of electrical machines using the Finite Element Method (FEM) with the help of **AI**.
 
 Integrating **FreeCAD, Gmsh, and Elmer FEM**, it provides a collection of tools and macros to simplify the simulation workflow, from geometry design to mesh generation and solver configuration.
 
