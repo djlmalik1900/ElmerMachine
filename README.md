@@ -44,7 +44,11 @@ Demonstration
 Watch the following video to see the Elmer FEM Workbench in action:
 
 ▶️ Watch the demonstration on YouTube  https://youtu.be/0sy9tSIZ_30 
+## 🎬 Demonstration Video
 
+Click the image below to watch the demonstration of Elmer FEM Workbench for FreeCAD.
+
+[![Elmer FEM Workbench Demonstration](https://img.youtube.com/vi/0sy9tSIZ_30 /maxresdefault.jpg)](https://www.youtube.com/watch?v=0sy9tSIZ_30 )
 The video demonstrates an example workflow, from electrical machine geometry creation to mesh generation, simulation setup, and result visualization.
 
 ## Install
