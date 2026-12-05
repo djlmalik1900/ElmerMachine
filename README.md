@@ -43,7 +43,7 @@ Demonstration
 
 Watch the following video to see the Elmer FEM Workbench in action:
 
-▶️ Watch the demonstration on YouTube
+▶️ Watch the demonstration on YouTube  https://youtu.be/0sy9tSIZ_30 
 
 The video demonstrates an example workflow, from electrical machine geometry creation to mesh generation, simulation setup, and result visualization.
 
