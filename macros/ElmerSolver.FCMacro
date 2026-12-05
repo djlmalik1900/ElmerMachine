@@ -1,0 +1,4145 @@
+# -*- coding: utf-8 -*-
+# ElmerSolver.FCMacro
+#
+# Simulation and solver settings for Elmer FEM.
+#
+# Tab "Simulation"   solution type (Magnetodynamics 3D / 2D, Electrostatic,
+#                    Static current, Electric force), simulation type
+#                    (static, harmonic, transient), SCANNING (the steps vary
+#                    a body force, e.g. the rotor position), time stepping,
+#                    output files, and the sif parameters ($ f, $ pp, ...)
+#                    Each simulation type has its own default solvers.
+# Tab "Solvers"      numerical settings of the main solver and of its
+#                    post-processing solver (a table of keywords: every
+#                    option can be edited, switched on / off or added from
+#                    a catalog of the Elmer keywords)
+# Tab "Loss"         FourierLoss solver, bodies of the loss equation
+#                    ("Equation 2"); the loss coefficients are in the
+#                    materials (ElmerMaterials.FCMacro)
+# Tab "Results"      fields calculated by the post solver, ResultOutput
+#                    solver, SaveScalars solver
+# Tab "Code"         any other solver, written as text
+#
+# Output (<project>/solver/):
+#     parameters.sif        $ f = 50 ... lines
+#     simulation.sif        keywords of the Simulation section
+#     <solver>.sif          keywords of every solver (no 'Solver N' line)
+#     solvers.json          everything for the sif writer: solvers in
+#                           order, equations (active solvers), loss bodies
+
+import json
+import math
+import os
+import re
+from types import SimpleNamespace
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerSolver"
+DATA_OBJECT = "ElmerSolverData"
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+# aliases of MachineGeometry.FCMacro, to read pp and the stack length
+ALIAS_POLE_PAIRS = "S_p"
+ALIAS_STACK = "S_Lstk"
+
+SOLUTIONS = [
+    ("mgdyn", "Magnetodynamics (3D, WhitneyAV)", "Cartesian 3D"),
+    ("mgdyn2d", "Magnetodynamics 2D", "Cartesian 2D"),
+    ("statmag", "Magnetostatics (StatMag)", "Cartesian 2D"),
+    ("statelec", "Electrostatics", "Cartesian 2D"),
+    ("statcurrent", "Electric current conduction", "Cartesian 2D"),
+    ("elforce", "Electric force (electrostatics + force)", "Cartesian 2D"),
+    ("indheat2d", "Induction heating 2D (MagnetoDynamics2D + Heat)",
+     "Cartesian 2D"),
+    ("indheat", "Induction heating 3D (WhitneyAV + Heat)", "Cartesian 3D"),
+]
+
+# induction heating uses the magnetodynamics solvers + a heat solver
+BASE_SOLUTION = {"indheat2d": "mgdyn2d", "indheat": "mgdyn"}
+
+SIM_TYPES = [
+    ("static", "Static (steady state)"),
+    ("harmonic", "Harmonic (steady state + angular frequency)"),
+    ("transient", "Transient"),
+]
+
+TIMESTEPPING = [
+    "BDF", "Crank-Nicolson", "Implicit Euler", "Explicit Euler", "Newmark",
+]
+
+COORD_SYSTEMS = [
+    "Cartesian 1D", "Cartesian 2D", "Cartesian 3D", "Polar 2D", "Polar 3D",
+    "Cylindric", "Cylindric Symmetric", "Axi Symmetric",
+]
+
+STEP_MODES = [
+    ("sizes", "Timestep Sizes (vector)"),
+    ("size", "Timestep Size (constant)"),
+    ("function", "Timestep Function (expression)"),
+]
+
+OUTPUT_CALLER_CHOICES = ["(not set)", "True", "False"]
+
+DEFAULT_PARAMS = [
+    ["f", "50", "supply frequency [Hz]"],
+    ["pp", "2", "pole pairs"],
+    ["slip", "0", "slip (0 = synchronous)"],
+    ["l", "0.1", "model depth / stack length [m]"],
+]
+
+# the machine parameters (f, pp, slip, l) only make sense for the
+# magnetodynamics solutions; the others (electrostatics, current
+# conduction, ...) start without parameters
+MAGNETIC_SOLUTIONS = ("mgdyn", "mgdyn2d", "indheat", "indheat2d")
+
+
+def default_params(solution):
+
+    if solution in MAGNETIC_SOLUTIONS:
+        return [list(p) for p in DEFAULT_PARAMS]
+
+    return []
+
+
+# ------------------------------------------------------------
+# CATALOGS
+# ------------------------------------------------------------
+
+# keywords of the Simulation section that can be added as extra lines
+SIMULATION_CATALOG = [
+    ("Steady State Max Iterations", "Steady State Max Iterations = 1"),
+    ("Steady State Min Iterations", "Steady State Min Iterations = 1"),
+    ("Steady State Convergence Tolerance",
+     "Steady State Convergence Tolerance = 1.0e-6"),
+    ("Initialize Dirichlet Conditions",
+     "Initialize Dirichlet Conditions = Logical False"),
+    ("Restart File", 'Restart File = File "case.result"'),
+    ("Restart Position", "Restart Position = Integer 0"),
+    ("Restart Time", "Restart Time = Real 0.0"),
+    ("Output File", 'Output File = File "case.result"'),
+    ("Simulation Timing", "Simulation Timing = Logical True"),
+    ("Frequency", "Frequency = Real $ f"),
+    ("Newmark Beta", "Newmark Beta = Real 0.25"),
+    ("Scanning", "Simulation Type = Scanning"),
+    ("Number of circuits",
+     "Circuits = Integer 1   ! only if circuit.definitions does not set it"),
+    ("Timestep Size = Variable (coordinate, timestep)",
+     'Timestep Size = Variable Coordinate, TimeStep\n'
+     '  Real MATC "0.001"'),
+    ("Output Intervals (vector)", "Output Intervals(2) = Integer 1 5"),
+    ("Timestep Sizes (vector)", "Timestep Sizes(2) = Real 0.001 0.002"),
+    ("Timestep Intervals (vector)", "Timestep Intervals(2) = Integer 50 50"),
+]
+
+# keywords that can be added to a solver: (group, keyword, default, note)
+SOLVER_CATALOG = [
+    ("Linear system", "Linear System Solver", "Iterative",
+     "Direct / Iterative / Multigrid"),
+    ("Linear system", "Linear System Direct Method", "Umfpack",
+     "Umfpack / Banded / MUMPS / CHOLMOD"),
+    ("Linear system", "Linear System Iterative Method", "BiCGStab",
+     "BiCGStab / BiCGStabl / GCR / CG / GMRES / IDRS / CGS"),
+    ("Linear system", "Linear System Preconditioning", "ILU0",
+     "None / Diagonal / ILU0 ... ILU9 / ILUT"),
+    ("Linear system", "Linear System Max Iterations", "1000", ""),
+    ("Linear system", "Linear System Convergence Tolerance", "1.0e-8", ""),
+    ("Linear system", "Linear System Abort Not Converged", "False", ""),
+    ("Linear system", "Linear System Residual Output", "Integer 20", ""),
+    ("Linear system", "Linear System GCR Restart", "500", "with GCR"),
+    ("Linear system", "BiCGstabl Polynomial Degree", "4", "with BiCGStabl"),
+    ("Linear system", "Linear System Symmetric", "True", ""),
+    ("Linear system", "Linear System Scaling", "Logical True", ""),
+    ("Linear system", "Linear System Row Equilibration", "Logical True", ""),
+    ("Linear system", "Linear System Refactorize", "Logical False",
+     "reuse the factorization"),
+    ("Linear system", "Optimize Bandwidth", "Logical True", ""),
+    ("Nonlinear system", "Nonlinear System Convergence Tolerance", "1e-6",
+     ""),
+    ("Nonlinear system", "Nonlinear System Max Iterations", "20", ""),
+    ("Nonlinear system", "Nonlinear System Min Iterations", "1", ""),
+    ("Nonlinear system", "Nonlinear System Relaxation Factor", "1.0", ""),
+    ("Nonlinear system", "Nonlinear System Newton After Iterations", "7",
+     "start Newton after n Picard iterations"),
+    ("Nonlinear system", "Nonlinear System Newton After Tolerance", "1e-3",
+     ""),
+    ("Nonlinear system", "Nonlinear System Convergence Measure", "Residual",
+     "Residual / Norm / Solution"),
+    ("Nonlinear system",
+     "Nonlinear System Compute Change in Scaled System", "Logical True", ""),
+    ("Nonlinear system", "Nonlinear System Consistent Norm", "Logical True",
+     ""),
+    ("Steady state", "Steady State Convergence Tolerance", "1.0e-6", ""),
+    ("Magnetodynamics", "Stabilize", "Logical False", ""),
+    ("Magnetodynamics", "Export Lagrange Multiplier", "Logical True", ""),
+    ("Magnetodynamics", "Partition Local Constraints", "Logical True", ""),
+    ("Magnetodynamics", "Mortar BCs Additive", "Logical True",
+     "with mortar boundary conditions"),
+    ("Magnetodynamics", "Apply Mortar BCs", "Logical True", ""),
+    ("Magnetodynamics", "Fix Input Current Density", "Logical True", "3D"),
+    ("Magnetodynamics", "Automated Source Projection BCs", "Logical True",
+     "3D"),
+    ("Magnetodynamics", "Use Piola Transform", "Logical True", "3D"),
+    ("Execution", "Exec Solver", 'String "Always"',
+     "Always / Before timestep / After timestep / After saving / Never"),
+    ("Execution", "Exec Interval", "Integer 1", ""),
+    ("Execution", "Exec Solver Interval", "Integer 1", ""),
+    ("Post-processing", "Calculate Nodal Forces", "Logical True", ""),
+    ("Post-processing", "Calculate Nodal Fields", "Logical True", ""),
+    ("Post-processing", "Calculate Elemental Fields", "Logical True", ""),
+    ("Post-processing", "Calculate Magnetic Torque", "Logical True", ""),
+    ("Post-processing", "Calculate Current Density", "Logical True", ""),
+    ("Post-processing", "Calculate Joule Heating", "Logical True", ""),
+    ("Post-processing", "Calculate Maxwell Stress", "Logical True", ""),
+    ("Post-processing", "Calculate Harmonic Loss", "Logical True",
+     "harmonic simulation"),
+    ("Electrostatics", "Calculate Electric Field", "Logical True", ""),
+    ("Electrostatics", "Calculate Electric Flux", "Logical True", ""),
+    ("Electrostatics", "Calculate Electric Energy", "Logical True", ""),
+    ("Electrostatics", "Calculate Capacitance Matrix", "Logical True", ""),
+    ("Electrostatics", "Capacitance Matrix Filename", 'File "cap.dat"', ""),
+    ("Static current", "Calculate Volume Current", "Logical True", ""),
+    ("Fourier loss", "Fourier Start Cycles", "Integer 1", ""),
+    ("Fourier loss", "Fourier Start Time", "Real 0.05", ""),
+    ("Fourier loss", "Fourier Integrate Cycles", "Integer 30", ""),
+    ("Fourier loss", "Fourier Series Components", "Integer 25", ""),
+    ("Result output", "Output File Name", "case", ""),
+    ("Result output", "Output Directory", "results", ""),
+    ("Result output", "Save Geometry Ids", "Logical True", ""),
+    ("Result output", "Vtu Format", "Logical True", ""),
+    ("Result output", "Binary Output", "Logical True", ""),
+    ("Result output", "Single Precision", "Logical True", ""),
+    ("Result output", "Coordinate Scaling Revert", "Logical True", ""),
+    ("Result output", "Discontinuous Bodies", "Logical True", ""),
+    ("Result output", "Scalar Field 1", '"magnetic flux density e"', ""),
+    ("Result output", "Vector Field 1", '"magnetic flux density e"', ""),
+    ("Result output", "Output Interval", "Integer 1", ""),
+    ("Save scalars", "File Append", "Logical True", ""),
+    ("Save scalars", "Parallel Reduce", "Logical True", ""),
+    ("Save scalars", "Variable 1", 'String "A"', ""),
+    ("Save scalars", "Operator 1", "String max", "min / max / sum / mean"),
+]
+
+
+# keywords of the MagnetoDynamics2D / post / loss / circuit / result
+# solvers that were not in the catalog yet
+_MORE_KEYWORDS = [
+    # all solvers
+    ("Execution", "Exec Intervals", "Integer 1", ""),
+
+    # MagnetoDynamics2D
+    ("Magnetodynamics 2D", "Nonlinear System Convergence Without Constraints",
+     "Logical True", ""),
+    ("Linear system", "Linear System Complex", "Logical True",
+     "complex systems (harmonic)"),
+    ("Linear system", "Linear System ILU Order", "1", ""),
+    ("Linear system", "Linear System ILUT Tolerance", "1.0e-3", ""),
+    ("Linear system", "Linear System Precondition Recompute", "1", ""),
+    ("Magnetodynamics 2D", "Lagrange Multiplier Name", 'String "Lagrange"', ""),
+    ("Magnetodynamics 2D", "Apply Contact BCs", "Logical True", ""),
+    ("Magnetodynamics 2D", "Use Transpose Values", "Logical True", ""),
+    ("Magnetodynamics 2D", "Eliminate Linear Constraints", "Logical True", ""),
+    ("Magnetodynamics 2D", "Eliminate Slave", "Logical True", ""),
+    ("Magnetodynamics 2D", "Eliminate From Master", "Logical True", ""),
+    ("Magnetodynamics 2D", "Harmonic Frequency", "Real $ f", ""),
+    ("Magnetodynamics 2D", "Quadratic Approximation", "Logical True", ""),
+    ("Magnetodynamics 2D", "Lagrange Gauge Penalization Coefficient",
+     "Real 0.0", ""),
+
+    # fields (MagnetoDynamics2D and the post solver)
+    ("Post-processing", "Calculate Magnetic Flux Density", "Logical True", ""),
+    ("Post-processing", "Calculate Magnetic Field", "Logical True", ""),
+    ("Post-processing", "Calculate Vector Potential", "Logical True", ""),
+    ("Post-processing",
+     "Calculate Magnetic Vector Potential Time Derivative",
+     "Logical True", ""),
+    ("Post-processing", "Calculate Lorentz Force", "Logical True", ""),
+    ("Post-processing", "Calculate Field Energy", "Logical True", ""),
+    ("Post-processing", "Calculate Total Current", "Logical True", ""),
+    ("Post-processing", "Calculate Coil Energy", "Logical True", ""),
+    ("Post-processing", "Loss Estimation", "Logical True", ""),
+    ("Post-processing", "Loss Frequency", "Real $ f", ""),
+    ("Post-processing", "Average Within Materials", "Logical True", ""),
+    ("Post-processing", "Skip Dynamic Systems", "Logical True", ""),
+
+    # Fourier loss
+    ("Fourier loss", "Target Variable", '"A"',
+     "or the variable solved in the time steps"),
+    ("Fourier loss", "Fourier Series Order", "Integer 25", ""),
+    ("Fourier loss", "Fourier Loss Frequency", "Real $ f", ""),
+    ("Fourier loss", "Fourier Loss Steps", "Integer 100", ""),
+    ("Fourier loss", "Fourier Loss Cycles", "Integer 1", ""),
+    ("Fourier loss", "Hysteresis Loss Coefficient", "Real 0.0", ""),
+    ("Fourier loss", "Eddy Current Loss Coefficient", "Real 0.0", ""),
+    ("Fourier loss", "Excess Loss Coefficient", "Real 0.0", ""),
+    ("Fourier loss", "Hysteresis Loss Exponent", "Real 2.0", ""),
+    ("Fourier loss", "Lamination Thickness", "Real 0.5e-3", "m"),
+    ("Fourier loss", "Electrical Conductivity", "Real 0.0", ""),
+    ("Fourier loss", "Core Density", "Real 7650.0", ""),
+    ("Fourier loss", "Calculate Core Loss", "Logical True", ""),
+    ("Fourier loss", "Calculate Hysteresis Loss", "Logical True", ""),
+    ("Fourier loss", "Calculate Eddy Current Loss", "Logical True", ""),
+    ("Fourier loss", "Calculate Excess Loss", "Logical True", ""),
+
+    # circuits
+    ("Circuits", "Variable", 'String "X"',
+     "circuit degree-of-freedom variable"),
+    ("Circuits", "No Matrix", "Logical True", ""),
+    ("Circuits", "Circuit File", 'File "circuit.cir"', ""),
+    ("Circuits", "Angular Frequency", "Real $ 2*pi*f", "harmonic"),
+    ("Circuits", "Harmonic Frequency", "Real $ f", "harmonic"),
+
+    # result output
+    ("Result output", "Output Format", "vtu",
+     "vtk / vtu / elmerpost / gid / tecplot / ascii"),
+    ("Result output", "Save High Order", "Logical True", ""),
+    ("Result output", "Discard DC Results", "Logical True", ""),
+    ("Result output", "Exec Nonlinear Solver", "Logical True", ""),
+
+    # magnetodynamics 3D / magnetostatics / electrostatics
+    ("Magnetodynamics 3D", "Edge Basis", "Logical True", "edge elements"),
+    ("Magnetodynamics 3D", "Use Lagrange Gauge", "Logical True", ""),
+    ("Magnetodynamics 3D", "Nonlinear Magnetics", "Logical True",
+     "BH curve of the materials"),
+    ("Electrostatics", "Calculate Electric Energy Density", "Logical True",
+     ""),
+
+    # Fourier loss
+    ("Fourier loss", "Target Variable AV", "Logical True", ""),
+    ("Fourier loss", "Target Variable Direct", "Logical True", ""),
+    ("Fourier loss", "Separate Loss Components", "Logical True", ""),
+    ("Fourier loss", "Inexact Integration", "Logical False", ""),
+    ("Fourier loss", "Simpsons Rule", "Logical True", ""),
+    ("Fourier loss", "Discontinuous Galerkin", "Logical True", ""),
+    ("Fourier loss", "Calculate Nodal Losses", "Logical True", ""),
+    ("Fourier loss", "Fourier Series Output", "Logical True", ""),
+    ("Fourier loss", "Frequency", "Real $ f", "base frequency"),
+    ("Fourier loss", "Fourier Start Timestep", "Integer 1", ""),
+    ("Fourier loss", "Harmonic Loss Field Exponent(3)", "Real 1.776 2.0 1.5",
+     "b1 b2 b3"),
+    ("Fourier loss", "Harmonic Loss Frequency Exponent(3)",
+     "Real 1.0 2.0 1.5", "a1 a2 a3"),
+    ("Fourier loss", "Harmonic Loss Field Exponent 1", "Real 1.776",
+     "componentwise form"),
+    ("Fourier loss", "Harmonic Loss Frequency Exponent 1", "Real 1.0",
+     "componentwise form"),
+
+    # save scalars
+    ("Save scalars", "File Name", 'String "scalar_output.dat"', ""),
+    ("Save scalars", "Output Directory", 'String "results"', ""),
+    ("Save scalars", "Save Directory", 'String "results"', ""),
+    ("Save scalars", "Filename Numbering", "Logical True", ""),
+    ("Save scalars", "Variable 2", 'String "A"', ""),
+    ("Save scalars", "Show Norm Header", "Logical True", ""),
+    ("Save scalars", "Show Variables Summary", "Logical True", ""),
+    ("Save scalars", "Name 1", 'String "my_value"', "header of Variable 1"),
+    ("Save scalars", "Body Id 1", "Integer 1", "restrict to a body"),
+    ("Save scalars", "Boundary Id 1", "Integer 1", "restrict to a boundary"),
+    ("Save scalars", "Mask Name", 'String "mask"', ""),
+
+    # heat equation (induction heating)
+    ("Heat equation", "Stabilize", "Logical True", ""),
+    ("Heat equation", "Bubbles", "Logical False", ""),
+]
+
+_known = set(k for _g, k, _d, _n in SOLVER_CATALOG)
+
+SOLVER_CATALOG += [e for e in _MORE_KEYWORDS if e[1] not in _known]
+
+
+# ------------------------------------------------------------
+# VALUES OFFERED IN A DROP-DOWN (the cell stays editable)
+# ------------------------------------------------------------
+
+LOGICAL_CHOICES = ["Logical True", "Logical False"]
+
+LOGICAL_KEYS = set(
+    k for _g, k, d, _n in SOLVER_CATALOG if d.startswith("Logical")
+) | {"Linear System Abort Not Converged", "Linear System Symmetric",
+     "Stabilize"}
+
+VALUE_CHOICES = {
+    "Exec Solver": [
+        'String "Always"', 'String "Never"', 'String "Before All"',
+        'String "After All"', 'String "Before Timestep"',
+        'String "After Timestep"', 'String "Before Saving"',
+        'String "After Saving"',
+    ],
+    "Linear System Solver": ["Direct", "Iterative"],
+    "Linear System Direct Method": [
+        "Banded", "Skyline", "UMFPACK", "MUMPS", "SuperLU", "Pastix",
+        "Pardiso", "PardisoProject", "SparseSolver", "ConvSparse",
+        "Lapack", "CHOLMOD",
+    ],
+    "Linear System Iterative Method": [
+        "CG", "CGNR", "BiCGStab", "BiCGStabL", "GCR", "GMRES", "IDR",
+        "IDRS", "TFQMR", "CGS", "BlockCG", "BlockGCR",
+    ],
+    "Linear System Preconditioning": [
+        "None", "Diagonal", "Jacobi", "ILU0", "ILU1", "ILU2", "ILU3",
+        "ILU4", "ILU5", "ILU6", "ILU7", "ILU8", "ILU9", "ILUT",
+        "Multigrid", "BoomerAMG", "Schwarz", "Vanka", "SOR", "Circuit",
+    ],
+    "Nonlinear System Convergence Measure": [
+        "Norm", "Solution", "Residual",
+    ],
+    "Output Format": [
+        "vtk", "vtu", "elmerpost", "gid", "tecplot", "ascii",
+    ],
+    "Operator 1": [
+        "int", "nodal average", "max", "min", "p-norm", "sum",
+    ],
+}
+
+# Procedure and Variable depend on the solver
+PROCEDURE_CHOICES = {
+    "main": [
+        'File "MagnetoDynamics2D" "MagnetoDynamics2D"',
+        'File "MagnetoDynamics2D" "MagnetoDynamics2DHarmonic"',
+        'File "MagnetoDynamics" "WhitneyAVSolver"',
+        'File "MagnetoDynamics" "WhitneyAVHarmonicSolver"',
+        'File "StatMag" "StatMagSolver"',
+        'File "StatElecSolve" "StatElecSolver"',
+        'File "StatCurrentSolve" "StatCurrentSolver"',
+    ],
+    "heat": ['File "HeatSolve" "HeatSolver"'],
+    "post": ['"MagnetoDynamics" "MagnetoDynamicsCalcFields"'],
+    "force": ['"ElectricForce" "StatElecForce"'],
+    "circuit": [
+        '"CircuitsAndDynamics" "CircuitsAndDynamics"',
+        '"CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"',
+    ],
+    "circout": [
+        '"CircuitsAndDynamics" "CircuitsOutput"',
+        '"CircuitsAndDynamics" "CircuitsOutputHarmonic"',
+    ],
+    "loss": ['"FourierLoss" "FourierLossSolver"'],
+    "result": ['"ResultOutputSolve" "ResultOutputSolver"'],
+    "scalars": ['"SaveData" "SaveScalars"'],
+}
+
+VARIABLE_CHOICES = {
+    "main": [
+        '"A"',
+        'String "A"',
+        'String "A[A Re:1 A Im:1]"',
+        'String "av"',
+    ],
+    "heat": ['String "Temperature"'],
+}
+
+
+# keywords of the two branches of the linear system: with Direct only the
+# direct ones are shown / written, with Iterative only the iterative ones
+DIRECT_KEYS = {"linear system direct method"}
+
+ITERATIVE_KEYS = {
+    "linear system iterative method", "linear system preconditioning",
+    "linear system max iterations", "linear system convergence tolerance",
+    "linear system abort not converged", "linear system residual output",
+    "linear system gcr restart", "bicgstabl polynomial degree",
+    "linear system ilu order", "linear system ilut tolerance",
+    "linear system precondition recompute",
+}
+
+
+def inactive_linear_keys(options):
+    """Lower-case keywords that do not apply to the chosen linear solver."""
+
+    method = ""
+
+    for o in options:
+
+        if o["key"].strip().lower() == "linear system solver" and o["on"]:
+            method = o["value"].lower().replace('"', "").replace(
+                "string", "").strip()
+
+    if method == "direct":
+        return ITERATIVE_KEYS
+
+    if method == "iterative":
+        return DIRECT_KEYS
+
+    return set()
+
+
+def choices_for(key, solver_id):
+    """Drop-down values of a keyword (empty list = free text)."""
+
+    k = key.strip()
+
+    if k == "Procedure":
+        return PROCEDURE_CHOICES.get(solver_id, [])
+
+    if k == "Variable":
+        return VARIABLE_CHOICES.get(solver_id, [])
+
+    for name, values in VALUE_CHOICES.items():
+        if name.lower() == k.lower():
+            return values
+
+    if k in LOGICAL_KEYS:
+        return LOGICAL_CHOICES
+
+    return []
+
+
+# ------------------------------------------------------------
+# FIELDS CALCULATED BY THE POST SOLVER
+# (keyword, label, default, solver id that gets the keyword)
+# ------------------------------------------------------------
+
+_MG_FLAGS = [
+    # primary fields
+    ("Calculate Magnetic Flux Density", "Magnetic flux density B", False,
+     "post"),
+    ("Calculate Magnetic Field", "Magnetic field", False, "post"),
+    ("Calculate Magnetic Field Strength", "Magnetic field strength H",
+     False, "post"),
+    ("Calculate Current Density", "Current density", True, "post"),
+    ("Calculate Electric Field", "Electric field", False, "post"),
+    ("Calculate Vector Potential", "Vector potential", False, "post"),
+    ("Calculate Magnetic Vector Potential", "Magnetic vector potential A",
+     True, "post"),
+    ("Calculate Nodal Fields", "Nodal fields", True, "post"),
+    ("Calculate Elemental Fields", "Elemental fields", False, "post"),
+    # energy and loss
+    ("Calculate Joule Heating", "Joule heating", False, "post"),
+    ("Calculate Magnetic Vector Potential Time Derivative",
+     "Time derivative of the vector potential", False, "post"),
+    ("Calculate Harmonic Loss", "Harmonic loss (harmonic simulation)",
+     False, "post"),
+    ("Loss Estimation", "Loss estimation (set 'Loss Frequency' too)",
+     False, "post"),
+    # forces and stress
+    ("Calculate Maxwell Stress", "Maxwell stress", False, "post"),
+    ("Calculate Nodal Forces", "Nodal forces", True, "post"),
+    ("Calculate Lorentz Force", "Lorentz force", False, "post"),
+    ("Calculate Magnetic Torque", "Magnetic torque", True, "post"),
+    # global quantities
+    ("Calculate Field Energy", "Field energy", False, "post"),
+    ("Calculate Total Current", "Total current", False, "post"),
+    ("Calculate Coil Energy", "Coil energy", False, "post"),
+    # discontinuity and averaging
+    ("Discontinuous Bodies", "Discontinuous bodies", False, "post"),
+    ("Average Within Materials", "Average within materials", False, "post"),
+    ("Skip Dynamic Systems", "Skip dynamic systems", False, "post"),
+]
+
+_ES_FLAGS = [
+    ("Calculate Electric Field", "Electric field", True, "main"),
+    ("Calculate Electric Energy Density", "Electric energy density", True,
+     "main"),
+    ("Calculate Electric Flux", "Electric flux", False, "main"),
+    ("Calculate Electric Energy", "Electric energy", False, "main"),
+    ("Calculate Capacitance Matrix", "Capacitance matrix", False, "main"),
+]
+
+_SC_FLAGS = [
+    ("Calculate Current Density", "Current density", True, "main"),
+    ("Calculate Electric Field", "Electric field", True, "main"),
+    ("Calculate Joule Heating", "Joule heating", False, "main"),
+    ("Calculate Volume Current", "Volume current", False, "main"),
+]
+
+_SM_FLAGS = [
+    ("Calculate Magnetic Flux Density", "Magnetic flux density B", True,
+     "main"),
+    ("Calculate Magnetic Field", "Magnetic field", True, "main"),
+    ("Calculate Maxwell Stress", "Maxwell stress", False, "main"),
+]
+
+# induction heating: the Joule heating feeds the heat equation
+_IH_FLAGS = [
+    (k, l, True if k == "Calculate Joule Heating" else d, t)
+    for k, l, d, t in _MG_FLAGS
+]
+
+FLAGS = {
+    "mgdyn": _MG_FLAGS,
+    "mgdyn2d": _MG_FLAGS,
+    "statmag": _SM_FLAGS,
+    "statelec": _ES_FLAGS,
+    "statcurrent": _SC_FLAGS,
+    "elforce": _ES_FLAGS,
+    "indheat2d": _IH_FLAGS,
+    "indheat": _IH_FLAGS,
+}
+
+# headings of the Results tab
+FLAG_GROUPS = {}
+
+for _keys, _group in (
+    (("Calculate Magnetic Flux Density", "Calculate Magnetic Field",
+      "Calculate Magnetic Field Strength", "Calculate Current Density",
+      "Calculate Electric Field", "Calculate Vector Potential",
+      "Calculate Magnetic Vector Potential", "Calculate Nodal Fields",
+      "Calculate Elemental Fields"), "Primary fields"),
+    (("Calculate Joule Heating",
+      "Calculate Magnetic Vector Potential Time Derivative",
+      "Calculate Harmonic Loss", "Loss Estimation",
+      "Calculate Electric Energy Density", "Calculate Electric Energy",
+      "Calculate Electric Flux"), "Energy, loss and flux"),
+    (("Calculate Maxwell Stress", "Calculate Nodal Forces",
+      "Calculate Lorentz Force", "Calculate Magnetic Torque"),
+     "Forces and stress"),
+    (("Calculate Field Energy", "Calculate Total Current",
+      "Calculate Coil Energy", "Calculate Capacitance Matrix",
+      "Calculate Volume Current"), "Global quantities"),
+    (("Discontinuous Bodies", "Average Within Materials",
+      "Skip Dynamic Systems"), "Discontinuity and averaging"),
+):
+    for _k in _keys:
+        FLAG_GROUPS[_k] = _group
+
+
+# ------------------------------------------------------------
+# DEFAULT SOLVERS
+# ------------------------------------------------------------
+
+def opt(key, value, on=True):
+    return {"key": key, "value": value, "on": on}
+
+
+def solver(sid, title, role, options, enabled=True):
+
+    return {
+        "id": sid,
+        "title": title,
+        "role": role,           # main / post / extra / loss / result / scalars
+        "enabled": enabled,
+        "options": options,
+    }
+
+
+def _default_solver_base(solution, sid):
+    """Default solver of the given id for a solution type."""
+
+    if sid == "main" and solution == "mgdyn2d":
+        return solver("main", "MgDyn2D (MagnetoDynamics2D)", "main", [
+            opt("Equation", 'String "MgDyn2D"'),
+            opt("Procedure", 'File "MagnetoDynamics2D" "MagnetoDynamics2D"'),
+            opt("Variable", 'String "A"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Stabilize", "Logical False"),
+            opt("Partition Local Constraints", "Logical True"),
+            opt("Nonlinear System Compute Change in Scaled System",
+                "Logical True"),
+            opt("Nonlinear System Convergence Measure", "Residual"),
+            opt("Nonlinear System Convergence Tolerance", "1e-6"),
+            opt("Nonlinear System Max Iterations", "20"),
+            opt("Nonlinear System Min Iterations", "1"),
+            opt("Nonlinear System Relaxation Factor", "1.0"),
+            opt("Nonlinear System Newton After Iterations", "7"),
+            opt("Export Lagrange Multiplier", "Logical True"),
+            opt("Linear System Abort Not Converged", "False"),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Iterative Method", "GCR"),
+            opt("Linear System GCR Restart", "500"),
+            opt("Bicgstabl Polynomial Degree", "4"),
+            opt("Linear System Preconditioning", "ILU2"),
+            opt("Linear System Max Iterations", "1500"),
+            opt("Linear System Residual Output", "Integer 20"),
+            opt("Linear System Convergence Tolerance", "1e-7"),
+            opt("Mortar BCs Additive", "Logical True"),
+            opt("Apply Mortar BCs", "Logical True"),
+            opt("Linear System Symmetric", "True", on=False),
+        ])
+
+    if sid == "post" and solution == "mgdyn2d":
+        return solver("post", "MgDyn2DPost (MagnetoDynamicsCalcFields)",
+                      "post", [
+            opt("Equation", 'String "MgDyn2DPost"'),
+            opt("Procedure", '"MagnetoDynamics" "MagnetoDynamicsCalcFields"'),
+            opt("Potential Variable", 'String "A"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Optimize Bandwidth", "Logical True"),
+            opt("Linear System Solver", "Direct"),
+        ])
+
+    if sid == "main" and solution == "mgdyn":
+        # the working 3D setting (WhitneyAVSolver); the rest is switched off
+        return solver("main", "MgDyn (WhitneyAVSolver)", "main", [
+            opt("Exec Solver", "Always"),
+            opt("Equation", '"MGDynamics"'),
+            opt("Variable", '"A"'),
+            opt("Procedure", '"MagnetoDynamics" "WhitneyAVSolver"'),
+            opt("NonLinear System Relaxation Factor", "1"),
+            opt("Export Lagrange Multiplier", "Logical True"),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Direct Method", "UMFPACK", on=False),
+            opt("Linear System Iterative Method", "BicgstabL"),
+            opt("Linear System preconditioning", "none"),
+            opt("Linear System Convergence Tolerance", "1.e-8"),
+            opt("Linear System Max Iterations", "3000"),
+            opt("Linear System Residual Output", "1000"),
+            opt("Linear System ILUT Tolerance", "1e-8"),
+            opt("BicgstabL polynomial degree", "6"),
+            opt("Steady State Convergence Tolerance", "1e-08"),
+            opt("Fix Input Current Density", "Logical True", on=False),
+            opt("Edge Basis", "Logical True", on=False),
+            opt("Use Lagrange Gauge", "Logical True", on=False),
+            opt("Lagrange Gauge Penalization Coefficient", "Real 0.0",
+                on=False),
+            opt("Quadratic Approximation", "Logical True", on=False),
+            opt("Nonlinear Magnetics", "Logical True", on=False),
+            opt("Nonlinear System Convergence Tolerance", "1e-6",
+                on=False),
+            opt("Nonlinear System Max Iterations", "20", on=False),
+            opt("Nonlinear System Min Iterations", "1", on=False),
+            opt("Nonlinear System Newton After Iterations", "7",
+                on=False),
+            opt("Nonlinear System Convergence Measure", "Residual",
+                on=False),
+            opt("Linear System Abort Not Converged", "False", on=False),
+            opt("Linear System Symmetric", "True", on=False),
+            opt("Apply Mortar BCs", "Logical True", on=False),
+            opt("Mortar BCs Additive", "Logical True", on=False),
+        ])
+
+    if sid == "post" and solution == "mgdyn":
+        return solver("post", "MgDynPost (MagnetoDynamicsCalcFields)",
+                      "post", [
+            opt("Equation", 'String "MgDynPost"'),
+            opt("Procedure", '"MagnetoDynamics" "MagnetoDynamicsCalcFields"'),
+            opt("Potential Variable", 'String "A"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Optimize Bandwidth", "Logical True"),
+            opt("Linear System Solver", "Direct"),
+        ])
+
+    if sid == "main" and solution in ("statelec", "elforce"):
+        return solver("main", "Electrostatics", "main", [
+            opt("Equation", 'String "Electrostatics"'),
+            opt("Procedure", 'File "StatElecSolve" "StatElecSolver"'),
+            opt("Variable", 'String "Potential"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Direct Method", "UMFPACK", on=False),
+            opt("Linear System Iterative Method", "CG"),
+            opt("Linear System Preconditioning", "ILU0"),
+            opt("Linear System Max Iterations", "500"),
+            opt("Linear System Convergence Tolerance", "1.0e-8"),
+            opt("Linear System Abort Not Converged", "False"),
+            opt("Steady State Convergence Tolerance", "1.0e-6"),
+            opt("Capacitance Matrix Filename", 'File "cap.dat"', on=False),
+        ])
+
+    if sid == "main" and solution == "statmag":
+        return solver("main", "StatMag (StatMagSolver)", "main", [
+            opt("Equation", 'String "StatMag"'),
+            opt("Procedure", 'File "StatMag" "StatMagSolver"'),
+            opt("Variable", 'String "A"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Nonlinear Magnetics", "Logical True"),
+            opt("Nonlinear System Max Iterations", "20"),
+            opt("Nonlinear System Convergence Tolerance", "1e-6"),
+            opt("Linear System Solver", "Direct"),
+            opt("Linear System Direct Method", "UMFPACK"),
+            opt("Linear System Convergence Tolerance", "1e-8", on=False),
+        ])
+
+    if sid == "force" and solution == "elforce":
+        return solver("force", "Electric force (StatElecForce)", "extra", [
+            opt("Equation", 'String "Electric Force"'),
+            opt("Procedure", '"ElectricForce" "StatElecForce"'),
+            opt("Exec Solver", 'String "Always"'),
+        ])
+
+    if sid == "main" and solution == "statcurrent":
+        return solver("main", "Current conduction (StatCurrents)", "main", [
+            opt("Equation", 'String "Current Conduction"'),
+            opt("Procedure", 'File "StatCurrentSolve" "StatCurrentSolver"'),
+            opt("Variable", 'String "Potential"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Direct Method", "UMFPACK", on=False),
+            opt("Linear System Iterative Method", "CG"),
+            opt("Linear System Preconditioning", "ILU0"),
+            opt("Linear System Max Iterations", "500"),
+            opt("Linear System Convergence Tolerance", "1.0e-8"),
+            opt("Linear System Abort Not Converged", "False"),
+            opt("Steady State Convergence Tolerance", "1.0e-6"),
+        ])
+
+    if sid == "loss":
+        # the defaults of the project: Fourier loss of the potential
+        return solver("loss", "FourierLoss", "loss", [
+            opt("Equation", '"Fourier"'),
+            opt("Exec Solver", "Always"),
+            opt("Procedure", '"FourierLoss" "FourierLossSolver"'),
+            opt("Target Variable", '"A"'),
+            opt("Target Variable Direct", "Logical True"),
+            opt("Target Variable", '"Magnetic Flux Density"', on=False),
+            opt("Variable", "Fourier Loss"),
+            opt("Fourier Loss Filename", 'File "Loss.dat"'),
+            # number of harmonics: high enough to capture the slotting
+            # effect (the time stepping must be fine enough too)
+            opt("Fourier Series Components", "Integer 25"),
+            # base frequency of the Fourier transform
+            opt("Frequency", "Real $ f"),
+            opt("Fourier Start Cycles", "Integer 1", on=False),
+            opt("Fourier Start Time", "Real 0.05"),
+            # averaging over this number of cycles
+            opt("Fourier Integrate Cycles", "Integer 2"),
+            opt("Discontinuous Galerkin", "Logical True", on=False),
+            opt("Calculate Elemental Fields", "Logical True"),
+            opt("Inexact Integration", "Logical False", on=False),
+            opt("Simpsons Rule", "Logical True", on=False),
+            opt("Harmonic Loss Field Exponent(3)", "Real 1.776 2.0 1.5"),
+            opt("Harmonic Loss Frequency Exponent(3)", "Real 1.0 2.0 1.5"),
+            # two-term model of the book
+            opt("Harmonic Loss Field Exponent(2)", "Real 1.92 2.0",
+                on=False),
+            opt("Harmonic Loss Frequency Exponent(2)", "Real 1.0 2.0",
+                on=False),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Iterative Method", "BicgStabl"),
+            opt("Linear System GCR Restart", "500"),
+            opt("Bicgstabl Polynomial Degree", "4"),
+            opt("Linear System Preconditioning", "ILU0"),
+            opt("Linear System Max Iterations", "1500"),
+            opt("Linear System Residual Output", "Integer 20"),
+            opt("Linear System Convergence Tolerance", "1e-7"),
+        ], enabled=False)
+
+    if sid == "heat":
+        return solver("heat", "Heat equation (HeatSolver)", "extra", [
+            opt("Equation", 'String "Heat Equation"'),
+            opt("Procedure", 'File "HeatSolve" "HeatSolver"'),
+            opt("Variable", 'String "Temperature"'),
+            opt("Exec Solver", 'String "Always"'),
+            opt("Stabilize", "Logical True"),
+            opt("Steady State Convergence Tolerance", "1.0e-5"),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Iterative Method", "BiCGStab"),
+            opt("Linear System Preconditioning", "ILU0"),
+            opt("Linear System Max Iterations", "500"),
+            opt("Linear System Convergence Tolerance", "1.0e-8"),
+            opt("Linear System Abort Not Converged", "False"),
+        ])
+
+    if sid == "result":
+        return solver("result", "ResultOutput", "result", [
+            opt("Equation", 'String "ResultOutput"'),
+            opt("Procedure", '"ResultOutputSolve" "ResultOutputSolver"'),
+            opt("Output File Name", "case"),
+            opt("Output Directory", "results"),
+            opt("Save Geometry Ids", "Logical True"),
+            opt("Vtu Format", "Logical True"),
+            opt("Binary Output", "Logical True"),
+            opt("Single Precision", "Logical True"),
+            opt("Coordinate Scaling Revert", "Logical True"),
+            opt("Scalar Field 1", '"magnetic flux density e"', on=False),
+            opt("Scalar Field 2", '"current density e"', on=False),
+            opt("Scalar Field 3", '"a"', on=False),
+            opt("Discontinuous Bodies", "Logical True"),
+        ])
+
+    if sid == "scalars":
+        return solver("scalars", "SaveScalars (circuit results)",
+                      "scalars", [
+            opt("Exec Solver", "Always"),
+            opt("Equation", "scalars"),
+            opt("Procedure", '"SaveData" "SaveScalars"'),
+            opt("Filename", 'File "circuit_output.dat"'),
+        ])
+
+    return None
+
+
+# ------------------------------------------------------------
+# THE FULL SETTINGS OF EACH SOLVER (your lists)
+# Every keyword of the lists is a row of the solver table: switched off,
+# with a typical value. The default configuration (switched on) stays.
+# A row starting with '!' is a heading (a comment line if switched on).
+# ------------------------------------------------------------
+
+def _h(title):
+    return ("! --- %s ---" % title, "")
+
+
+_EXEC = [
+    ("Exec Solver", 'String "Always"'),
+    ("Exec Intervals", "Integer 1"),
+    ("Optimize Bandwidth", "Logical True"),
+]
+
+_NONLINEAR = [
+    _h("Nonlinear system"),
+    ("Nonlinear System Max Iterations", "20"),
+    ("Nonlinear System Convergence Tolerance", "1e-6"),
+    ("Nonlinear System Newton After Iterations", "7"),
+    ("Nonlinear System Newton After Tolerance", "1e-3"),
+    ("Nonlinear System Relaxation Factor", "1.0"),
+    ("Nonlinear System Convergence Measure", "Residual"),
+    ("Nonlinear System Convergence Without Constraints", "Logical True"),
+]
+
+_LINEAR_BASIC = [
+    _h("Linear system"),
+    ("Linear System Solver", "Iterative"),
+    ("Linear System Direct Method", "UMFPACK"),
+    ("Linear System Iterative Method", "BiCGStab"),
+    ("Linear System Preconditioning", "ILU0"),
+    ("Linear System Max Iterations", "1000"),
+    ("Linear System Convergence Tolerance", "1e-8"),
+    ("Linear System Abort Not Converged", "False"),
+]
+
+_LINEAR_RESID = _LINEAR_BASIC + [
+    ("Linear System Residual Output", "Integer 20"),
+]
+
+_LINEAR_FULL = _LINEAR_RESID + [
+    ("Linear System Symmetric", "True"),
+    ("Linear System Complex", "Logical True"),
+    ("Linear System ILU Order", "1"),
+    ("Linear System ILUT Tolerance", "1.0e-3"),
+    ("Linear System GCR Restart", "500"),
+    ("BiCGstabl Polynomial Degree", "4"),
+    ("Linear System Precondition Recompute", "1"),
+]
+
+_MORTAR = [
+    _h("Constraints and mortar"),
+    ("Export Lagrange Multiplier", "Logical True"),
+    ("Lagrange Multiplier Name", 'String "Lagrange"'),
+    ("Apply Mortar BCs", "Logical True"),
+    ("Apply Contact BCs", "Logical True"),
+    ("Mortar BCs Additive", "Logical True"),
+    ("Use Transpose Values", "Logical True"),
+    ("Eliminate Linear Constraints", "Logical True"),
+    ("Eliminate Slave", "Logical True"),
+    ("Eliminate From Master", "Logical True"),
+    ("Steady State Convergence Tolerance", "1.0e-6"),
+]
+
+FULL_SETTINGS = {
+
+    # MagnetoDynamics2D (+ harmonic)
+    "mgdyn2d_main": _EXEC + [
+        _h("MagnetoDynamics2D / harmonic"),
+        ("Harmonic Frequency", "Real $ f"),
+        ("Quadratic Approximation", "Logical True"),
+        ("Fix Input Current Density", "Logical True"),
+        ("Lagrange Gauge Penalization Coefficient", "Real 0.0"),
+    ] + _NONLINEAR + _LINEAR_FULL + _MORTAR + [
+        _h("Post-processing flags of the solver"),
+        ("Calculate Magnetic Flux Density", "Logical True"),
+        ("Calculate Magnetic Field", "Logical True"),
+        ("Calculate Current Density", "Logical True"),
+        ("Calculate Electric Field", "Logical True"),
+        ("Calculate Joule Heating", "Logical True"),
+        ("Calculate Maxwell Stress", "Logical True"),
+        ("Calculate Nodal Forces", "Logical True"),
+        ("Calculate Harmonic Loss", "Logical True"),
+    ],
+
+    # MagnetoDynamics 3D (WhitneyAV)
+    "mgdyn_main": _EXEC + [
+        _h("3D edge element and formulation"),
+        ("Edge Basis", "Logical True"),
+        ("Harmonic Frequency", "Real $ f"),
+        ("Fix Input Current Density", "Logical True"),
+        ("Use Lagrange Gauge", "Logical True"),
+        ("Lagrange Gauge Penalization Coefficient", "Real 0.0"),
+        ("Quadratic Approximation", "Logical True"),
+        ("Nonlinear Magnetics", "Logical True"),
+        _h("Post-processing flags of the solver"),
+        ("Calculate Magnetic Flux Density", "Logical True"),
+        ("Calculate Magnetic Field", "Logical True"),
+        ("Calculate Current Density", "Logical True"),
+        ("Calculate Electric Field", "Logical True"),
+        ("Calculate Joule Heating", "Logical True"),
+        ("Calculate Maxwell Stress", "Logical True"),
+        ("Calculate Nodal Forces", "Logical True"),
+        ("Calculate Lorentz Force", "Logical True"),
+        ("Calculate Field Energy", "Logical True"),
+        ("Calculate Total Current", "Logical True"),
+    ] + _NONLINEAR + _LINEAR_FULL + _MORTAR,
+
+    # post-processing solver (its 'Calculate ...' fields: Results tab)
+    "post": _EXEC + [
+        _h("Loss"),
+        ("Loss Frequency", "Real $ f"),
+    ] + _LINEAR_RESID,
+
+    # magnetostatics
+    "statmag_main": _EXEC + [
+        _h("Nonlinear magnetics"),
+        ("Nonlinear Magnetics", "Logical True"),
+        ("Nonlinear System Max Iterations", "20"),
+        ("Nonlinear System Convergence Tolerance", "1e-6"),
+    ] + _LINEAR_BASIC,
+
+    # electrostatics / current conduction
+    "statelec_main": _EXEC + _LINEAR_BASIC,
+    "statcurrent_main": _EXEC + _LINEAR_BASIC,
+
+    # heat equation
+    "heat": _EXEC + _LINEAR_BASIC,
+
+    # circuits
+    "circuit": _EXEC + [
+        _h("Circuit definition and file input"),
+        ("Circuit File", 'File "circuit.cir"'),
+        _h("Harmonic and frequency parameters"),
+        ("Angular Frequency", "Real $ 2*pi*f"),
+        ("Harmonic Frequency", "Real $ f"),
+    ] + _NONLINEAR + _LINEAR_FULL + [
+        ("Steady State Convergence Tolerance", "1.0e-6"),
+    ],
+
+    "circout": _EXEC + [
+        _h("Output and variable saving"),
+        ("Variable", 'String "X"'),
+        ("Discontinuous Bodies", "Logical True"),
+        ("Average Within Materials", "Logical True"),
+    ] + _LINEAR_RESID,
+
+    # Fourier loss
+    "loss": _EXEC + [
+        _h("Target variable configuration"),
+        ("Target Variable AV", "Logical True"),
+        ("Separate Loss Components", "Logical True"),
+        _h("Integration and numerical formulation"),
+        ("Average Within Materials", "Logical True"),
+        ("Calculate Nodal Losses", "Logical True"),
+        _h("Frequency and harmonics"),
+        ("Fourier Series Output", "Logical True"),
+        ("Angular Frequency", "Real $ 2*pi*f"),
+        _h("Time window"),
+        ("Fourier Start Timestep", "Integer 1"),
+    ] + _LINEAR_BASIC,
+
+    # result output
+    "result": _EXEC + [
+        _h("Output format and file naming"),
+        ("Output Format", "vtu"),
+        ("Save High Order", "Logical True"),
+        ("Discard DC Results", "Logical True"),
+        _h("Field filtering and variable selection"),
+        ("Vector Field 1", '"magnetic flux density e"'),
+        ("Scalar Field 1", '"potential"'),
+        ("Exec Nonlinear Solver", "Logical True"),
+    ],
+
+    # save scalars
+    "scalars": _EXEC + [
+        _h("File output controls"),
+        ("File Name", 'String "scalar_output.dat"'),
+        ("Output Directory", 'String "results"'),
+        ("Filename Numbering", "Logical True"),
+        _h("Output formatting"),
+        ("Variable 1", 'String "Time"'),
+        ("Variable 2", 'String "A"'),
+        ("Save Directory", 'String "results"'),
+        ("Show Norm Header", "Logical True"),
+        ("Show Variables Summary", "Logical True"),
+        _h("Integration and domain extraction"),
+        ("Operator 1", "max"),
+        ("Name 1", 'String "my_value"'),
+        ("Body Id 1", "Integer 1"),
+        ("Boundary Id 1", "Integer 1"),
+        ("Mask Name", 'String "mask"'),
+    ],
+}
+
+
+# the full setting of the solvers (switched-off rows) is optional: the
+# dialog switches it on / off ("Show all keywords")
+SHOW_ALL = {"on": False}
+
+
+def full_key(solution, sid):
+    """Key of FULL_SETTINGS for a solver of a solution type."""
+
+    base = BASE_SOLUTION.get(solution, solution)
+
+    if sid == "main":
+        return base + "_main"
+
+    return sid
+
+
+def add_full_rows(s, rows):
+    """
+    Append the keywords of 'rows' that the solver does not have yet, as
+    switched-off rows (the rows that exist, on or off, are not touched).
+    """
+
+    have = set(o["key"].strip().lower() for o in s["options"])
+
+    for key, value in rows:
+
+        if key.lower() in have:
+            continue
+
+        row = opt(key, value, on=False)
+        row["full"] = True          # added by the full setting
+
+        s["options"].append(row)
+
+        have.add(key.lower())
+
+
+def remove_full_rows(s):
+    """Remove the switched-off rows that the full setting added."""
+
+    s["options"] = [
+        o for o in s["options"]
+        if not (o.get("full") and not o["on"])
+    ]
+
+
+def circuit_procedures(sim_type):
+    """(circuit solver, circuit output) procedures of a simulation type."""
+
+    if sim_type == "harmonic":
+        return (
+            '"CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"',
+            '"CircuitsAndDynamics" "CircuitsOutputHarmonic"',
+        )
+
+    return (
+        '"CircuitsAndDynamics" "CircuitsAndDynamics"',
+        '"CircuitsAndDynamics" "CircuitsOutput"',
+    )
+
+
+def set_option(s, key, value):
+    """Change (or add) the value of an option of a solver."""
+
+    for o in s["options"]:
+        if o["key"].strip().lower() == key.lower():
+            o["value"] = value
+            return
+
+    s["options"].append(opt(key, value))
+
+
+def default_solver(solution, sid, sim_type="transient"):
+    """
+    Default solver of the given id for a solution type and a simulation
+    type (static / harmonic / transient), with the full setting of the
+    solver as switched-off rows.
+    """
+
+    s = _solver_with_defaults(solution, sid, sim_type)
+
+    if s is not None and SHOW_ALL["on"]:
+        add_full_rows(s, FULL_SETTINGS.get(full_key(solution, sid), []))
+
+    return s
+
+
+def _solver_with_defaults(solution, sid, sim_type):
+
+    if sid == "circuit":
+
+        return solver("circuit", "Circuits", "circuit", [
+            opt("Equation", 'String "Circuits"'),
+            opt("Procedure", circuit_procedures(sim_type)[0]),
+            opt("Exec Solver", "Always"),
+            opt("Variable", 'String "X"', on=False),
+            opt("No Matrix", "Logical True", on=False),
+        ])
+
+    if sid == "coil":
+
+        if BASE_SOLUTION.get(solution, solution) != "mgdyn":
+            return None
+
+        # CoilSolver of the 3D coils (active only on the coil bodies)
+        return solver("coil", "CoilSolver (3D coils)", "coil", [
+            opt("Exec Solver", 'String "Always"'),
+            opt("Equation", 'String "CoilSolver"'),
+            opt("Procedure", '"CoilSolver" "CoilSolver"'),
+            opt("Linear System Solver", "Iterative"),
+            opt("Linear System Preconditioning", "ILU1"),
+            opt("Linear System Max Iterations", "500"),
+            opt("Linear System Convergence Tolerance", "1e-8"),
+            opt("Linear System Iterative Method", "BiCGStab"),
+            opt("Linear System Residual Output", "1"),
+            opt("Normalize Coil Current", "Logical True"),
+            opt("Fix Input Current Density", "Logical True"),
+            opt("Nonlinear System Consistent Norm", "Logical True"),
+            # the writer sets it from the circuits (closed / open coils)
+            opt("Coil Closed", "Logical False"),
+            opt("Narrow Interface", "Logical True"),
+            opt("Save Coil Set", "Logical True"),
+            opt("Save Coil Index", "Logical True"),
+            opt("Calculate Elemental Fields", "Logical True"),
+        ])
+
+    if sid == "circout":
+
+        return solver("circout", "CircuitsOutput (circuit results)",
+                      "circout", [
+            opt("Exec Solver", "Always"),
+            opt("Equation", "CircOutput"),
+            opt("Procedure", circuit_procedures(sim_type)[1]),
+        ])
+
+    # induction heating = magnetodynamics + heat
+    base = BASE_SOLUTION.get(solution, solution)
+
+    s = _default_solver_base(base, sid)
+
+    if s is None:
+        return None
+
+    # the harmonic magnetodynamics solvers
+    if sid == "main" and sim_type == "harmonic":
+
+        if base == "mgdyn2d":
+            set_option(
+                s, "Procedure",
+                'File "MagnetoDynamics2D" "MagnetoDynamics2DHarmonic"'
+            )
+
+        elif base == "mgdyn":
+            set_option(
+                s, "Procedure",
+                'File "MagnetoDynamics" "WhitneyAVHarmonicSolver"'
+            )
+
+        if base == "mgdyn2d":
+            set_option(
+                s, "Variable",
+                'String "A[A Re:1 A Im:1]"'
+            )
+
+        elif base == "mgdyn":
+            set_option(s, "Variable", 'String "A[A Re:1 A Im:1]"')
+
+    return s
+
+
+def default_solvers(solution, sim_type="transient"):
+    """The solvers of a solution type (circuit + main + post / force)."""
+
+    ids = ["circuit", "main"]
+
+    # 3D coils: the CoilSolver comes first
+    if BASE_SOLUTION.get(solution, solution) == "mgdyn":
+        ids.insert(0, "coil")
+
+    if solution in ("mgdyn", "mgdyn2d", "indheat", "indheat2d"):
+        ids.append("post")
+
+    if solution == "elforce":
+        ids.append("force")
+
+    if solution in ("indheat", "indheat2d"):
+        ids.append("heat")
+
+    solvers = [default_solver(solution, i, sim_type) for i in ids]
+
+    return [s for s in solvers if s is not None]
+
+
+def default_flags(solution):
+    return {k: d for k, _l, d, _t in FLAGS[solution]}
+
+
+# ------------------------------------------------------------
+# DATA MODEL
+# ------------------------------------------------------------
+
+def new_sim():
+
+    return {
+        "max_output": 3,
+        "coord_system": "Cartesian 2D",
+        "coord_mapping": "1 2 3",
+        "coord_scaling": "0.001",
+        "use_mesh_names": True,
+        "circuit_depth": "l",           # '' = not written
+        "steady_iterations": 1,         # written when > 1
+        "angular_frequency": "2*pi*f",
+        "timestepping": "BDF",
+        "bdf_order": 2,
+        "newmark_beta": "0.25",
+        "output_intervals": "1",
+        "timestep_sizes": "0.001",
+        "timestep_intervals": "100",
+        "step_mode": "sizes",           # sizes / size / function
+        "scanning": False,              # static / harmonic scanning
+        "scan_intervals": "10",         # number of positions
+        "scan_sizes": "1",              # time increment of a step
+        "time_period": "",              # '' = not written
+        "output_file": "",
+        "post_file": "",
+        "solver_input_file": "",
+        "output_caller": "",            # '' / True / False
+        "extra": "",
+    }
+
+
+def new_data():
+
+    solution = "mgdyn2d"
+
+    solvers = default_solvers(solution, "transient")
+
+    solvers.append(default_solver(solution, "result"))
+    solvers.append(default_solver(solution, "scalars"))
+    solvers.append(default_solver(solution, "loss"))
+    solvers.append(default_solver(solution, "circout", "transient"))
+
+    return {
+        "solution": solution,
+        "sim_type": "transient",
+        "sim": new_sim(),
+        "params": default_params(solution),
+        "solvers": solvers,
+        "flags": default_flags(solution),
+        "loss_entities": [],
+        "code": [],
+        "next_uid": 1,
+    }
+
+
+def find_solver(data, sid):
+
+    for s in data["solvers"]:
+        if s["id"] == sid:
+            return s
+
+    return None
+
+
+def apply_solution(data, solution):
+    """New solution type: coordinate system, solvers and flags."""
+
+    old_solution = data["solution"]
+
+    data["solution"] = solution
+
+    for sol, _label, coord in SOLUTIONS:
+        if sol == solution:
+            data["sim"]["coord_system"] = coord
+
+    # parameters: the default ones follow the solution type (parameters
+    # that you edited are kept)
+    if [list(p) for p in data["params"]] == default_params(old_solution):
+        data["params"] = default_params(solution)
+
+    # the circuit model depth ($ l) only exists with the machine parameters
+    depth = data["sim"]["circuit_depth"].strip()
+
+    if solution in MAGNETIC_SOLUTIONS \
+            and BASE_SOLUTION.get(solution, solution) != "mgdyn":
+        if not depth:
+            data["sim"]["circuit_depth"] = "l"
+    elif depth == "l":
+        data["sim"]["circuit_depth"] = ""
+
+    keep = [s for s in data["solvers"]
+            if s["id"] in ("result", "scalars", "loss", "circout")]
+
+    data["solvers"] = default_solvers(solution, data["sim_type"]) + keep
+
+    data["flags"] = default_flags(solution)
+
+    sync_variable(data)
+
+
+def apply_study_defaults(data):
+    """New simulation type: the solvers get the defaults of that type."""
+
+    keep = [s for s in data["solvers"]
+            if s["id"] in ("result", "scalars", "loss")]
+
+    data["solvers"] = (
+        default_solvers(data["solution"], data["sim_type"]) + keep
+        + [default_solver(data["solution"], "circout", data["sim_type"])]
+    )
+
+    sync_variable(data)
+
+
+# ------------------------------------------------------------
+# TEXT GENERATION
+# ------------------------------------------------------------
+
+def solver_lines(s):
+    """Keywords of a solver (options that are on)."""
+
+    L = []
+
+    skip = inactive_linear_keys(s["options"])
+
+    for o in s["options"]:
+
+        key = o["key"].strip()
+
+        if not o["on"] or not key or key.lower() in skip:
+            continue
+
+        value = o["value"].strip()
+
+        L.append("  %s = %s" % (key, value) if value else "  " + key)
+
+    return L
+
+
+def flag_lines(data, sid):
+    """'Calculate ...' keywords that the Results tab puts in a solver."""
+
+    L = []
+
+    for key, _label, _default, target in FLAGS[data["solution"]]:
+
+        if target == sid and data["flags"].get(key):
+            L.append("  %s = Logical True" % key)
+
+    return L
+
+
+def full_solver_lines(data, s):
+    return solver_lines(s) + flag_lines(data, s["id"])
+
+
+def equation_name(s):
+    """Value of the Equation keyword without String / quotes."""
+
+    for o in s["options"]:
+
+        if o["key"].strip().lower() == "equation" and o["on"]:
+
+            v = o["value"].strip()
+            v = re.sub(r"^(string|file)\s+", "", v, flags=re.I)
+
+            return v.strip('"')
+
+    return s["title"]
+
+
+def simulation_lines(data):
+    """Keywords of the Simulation section."""
+
+    s = data["sim"]
+    t = data["sim_type"]
+
+    scanning = bool(s.get("scanning")) and t != "transient"
+
+    L = []
+
+    L.append("  Max Output Level = %d" % s["max_output"])
+    L.append('  Coordinate System = String "%s"' % s["coord_system"])
+    L.append("  Coordinate Mapping(3) = Integer %s" % s["coord_mapping"])
+    L.append("  Coordinate Scaling = Real %s" % s["coord_scaling"])
+
+    if t == "transient":
+
+        L.append("  Simulation Type = Transient")
+        L.append("  Timestepping Method = %s" % s["timestepping"])
+
+        if s["timestepping"] == "BDF":
+            L.append("  BDF Order = %d" % s["bdf_order"])
+
+        if s["timestepping"] == "Newmark":
+            L.append("  Newmark Beta = Real %s" % s["newmark_beta"])
+
+        L.append("  Output Intervals = %s" % s["output_intervals"])
+
+        mode = s.get("step_mode", "sizes")
+
+        if mode == "size":
+            L.append("  Timestep Size = Real $ %s" % s["timestep_sizes"])
+        elif mode == "function":
+            L.append("  Timestep Function = Real $ %s" % s["timestep_sizes"])
+        else:
+            L.append("  Timestep Sizes = $ %s" % s["timestep_sizes"])
+
+        L.append("  Timestep Intervals = $ %s" % s["timestep_intervals"])
+
+    else:
+
+        L.append(
+            "  Simulation Type = Scanning" if scanning
+            else "  Simulation Type = Steady State"
+        )
+
+        if t == "harmonic":
+            L.append(
+                "  Angular Frequency = Real $ %s" % s["angular_frequency"]
+            )
+
+        if scanning:
+
+            # the steps vary a body force (e.g. Mesh Rotate with tx)
+            L.append("  Output Intervals = %s" % s["output_intervals"])
+            L.append("  Timestep Intervals = $ %s" % s["scan_intervals"])
+            L.append("  Timestep Sizes = $ %s" % s["scan_sizes"])
+
+        elif s["steady_iterations"] > 1:
+
+            L.append(
+                "  Steady State Max Iterations = %d" % s["steady_iterations"]
+            )
+
+    if s.get("time_period", "").strip():
+        L.append("  Time Period = Real $ %s" % s["time_period"].strip())
+
+    if s["use_mesh_names"]:
+        L.append("  Use Mesh Names = Logical True")
+
+    # 3D models have no model depth
+    if s["circuit_depth"].strip() \
+            and BASE_SOLUTION.get(data["solution"], data["solution"]) \
+            != "mgdyn":
+        L.append("  Circuit Model Depth = Real $ %s" % s["circuit_depth"].strip())
+
+    for key, label in (("output_file", "Output File"),
+                       ("post_file", "Post File"),
+                       ("solver_input_file", "Solver Input File")):
+
+        if s.get(key, "").strip():
+            L.append('  %s = File "%s"' % (label, s[key].strip()))
+
+    if s.get("output_caller") in ("True", "False"):
+        L.append("  Output Caller = Logical %s" % s["output_caller"])
+
+    for line in s["extra"].splitlines():
+
+        if line.strip():
+            L.append("  " + line.strip())
+
+    return L
+
+
+def parameters_text(data):
+    """'$ name = value' lines."""
+
+    L = []
+
+    for name, value, comment in data["params"]:
+
+        if not name.strip():
+            continue
+
+        line = "$ %s = %s" % (name.strip(), value.strip() or "0")
+
+        if comment.strip():
+            line += "      ! " + comment.strip()
+
+        L.append(line)
+
+    return "\n".join(L) + "\n"
+
+
+def ordered_solvers(data):
+    """Enabled solvers in the order of the sif: [(solver, lines, active_in)]"""
+
+    result = []
+
+    # circuit solver before the main solver, circuit output after it
+    for sid in ("coil", "circuit", "main", "post", "force", "heat",
+                "circout"):
+
+        s = find_solver(data, sid)
+
+        if s is not None and s["enabled"]:
+            # the CoilSolver only works on the coil bodies
+            result.append((s, full_solver_lines(data, s),
+                           "coils" if sid == "coil" else "all"))
+
+    for sid in ("result", "scalars"):
+
+        s = find_solver(data, sid)
+
+        if s is not None and s["enabled"]:
+            result.append((s, full_solver_lines(data, s), "all"))
+
+    s = find_solver(data, "loss")
+
+    if s is not None and s["enabled"]:
+        result.append((s, full_solver_lines(data, s), "loss"))
+
+    for c in data["code"]:
+
+        if c["enabled"]:
+
+            fake = solver("code_" + c["name"], c["name"], "code", [])
+
+            lines = [
+                "  " + line.strip() if not line.startswith(" ")
+                else line.rstrip()
+                for line in c["lines"].splitlines() if line.strip()
+            ]
+
+            result.append((fake, lines, "all" if c["all_bodies"] else "none"))
+
+    return result
+
+
+def equations_info(data):
+    """Which solvers are active in the equations of the bodies."""
+
+    base = []
+    loss = []
+
+    for s, _lines, active in ordered_solvers(data):
+
+        if active == "all":
+            base.append(s["id"])
+            loss.append(s["id"])
+
+        elif active == "loss":
+            loss.append(s["id"])
+
+    return {"base": base, "loss": loss}
+
+
+def validate(data):
+    """Returns (errors, warnings)."""
+
+    errors = []
+    warnings = []
+
+    s = data["sim"]
+    t = data["sim_type"]
+
+    if t == "transient":
+
+        for key, label in (("timestep_sizes", "Timestep sizes"),
+                           ("timestep_intervals", "Timestep intervals"),
+                           ("output_intervals", "Output intervals")):
+            if not s[key].strip():
+                errors.append("%s is empty." % label)
+
+    if t == "harmonic" and not s["angular_frequency"].strip():
+        errors.append("The angular frequency is empty.")
+
+    if t != "transient" and s.get("scanning"):
+
+        for key, label in (("scan_intervals", "Scanning: number of steps"),
+                           ("scan_sizes", "Scanning: time increment")):
+            if not s[key].strip():
+                errors.append("%s is empty." % label)
+
+    names = set()
+
+    for name, value, _c in data["params"]:
+
+        n = name.strip()
+
+        if not n:
+            continue
+
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n):
+            errors.append("Parameter '%s' is not a valid name." % n)
+
+        if n in names:
+            errors.append("Duplicate parameter: " + n)
+
+        names.add(n)
+
+    loss = find_solver(data, "loss")
+
+    if loss is not None and loss["enabled"]:
+
+        if not data["loss_entities"]:
+            errors.append(
+                "The loss calculation is active but no entity has the "
+                "loss equation."
+            )
+
+        if t != "transient":
+            warnings.append(
+                "The FourierLoss solver needs a transient simulation "
+                "(use 'Calculate Harmonic Loss' for harmonic runs)."
+            )
+
+        if data["solution"] not in ("mgdyn", "mgdyn2d", "indheat",
+                                    "indheat2d"):
+            warnings.append(
+                "The loss calculation is meant for magnetodynamics."
+            )
+
+    if data["solution"] in ("mgdyn2d",) and s["coord_system"] \
+            == "Cartesian 3D":
+        warnings.append("Magnetodynamics 2D with a 3D coordinate system.")
+
+    if not any(sv["id"] == "main" and sv["enabled"]
+               for sv in data["solvers"]):
+        errors.append("The main solver is switched off.")
+
+    return errors, warnings
+
+
+# ------------------------------------------------------------
+# DOCUMENT
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Solver"
+
+    if "ProjectDir" not in grp.PropertiesList:
+        grp.addProperty("App::PropertyString", "ProjectDir", "Elmer", "")
+
+    return grp
+
+
+def default_project_dir(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is not None and "ProjectDir" in grp.PropertiesList \
+            and grp.ProjectDir:
+        return grp.ProjectDir
+
+    for other in ("ElmerMotion", "ElmerBoundaryConditions",
+                  "ElmerExcitations", "ElmerMaterials", "ElmerMagnets"):
+
+        g = doc.getObject(other)
+
+        if g is not None and "ProjectDir" in g.PropertiesList \
+                and g.ProjectDir:
+            return g.ProjectDir
+
+    if doc.FileName:
+        return os.path.dirname(doc.FileName)
+
+    return DEFAULT_PROJECTS
+
+
+def load_data(doc):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    data = new_data()
+
+    if obj is not None and "SolverData" in obj.PropertiesList:
+
+        try:
+
+            loaded = json.loads(obj.SolverData)
+
+            if "solvers" in loaded and "sim" in loaded:
+
+                data.update(loaded)
+
+                sim = new_sim()
+                sim.update(loaded["sim"])
+                data["sim"] = sim
+
+        except Exception:
+            pass
+
+    for key in ("loss_entities", "code", "params", "flags"):
+        data.setdefault(key, new_data()[key])
+
+    # the magnetic potential is called A everywhere (never "Potential")
+    if data["solution"] in MAGNETIC_SOLUTIONS + ("statmag",):
+
+        for s in data["solvers"]:
+
+            for o in s["options"]:
+
+                key = o["key"].strip().lower()
+
+                if key in ("variable", "potential variable",
+                           "target variable") \
+                        or re.fullmatch(r"variable \d+", key):
+
+                    v = o["value"]
+
+                    if re.search(r'"Potential(\[|")', v):
+                        o["value"] = v.replace(
+                            "Potential Re", "A Re").replace(
+                            "Potential Im", "A Im").replace(
+                            '"Potential', '"A')
+
+    # optional: the full setting of every solver (switched-off rows)
+    SHOW_ALL["on"] = bool(data.get("show_all", False))
+
+    if SHOW_ALL["on"]:
+        for s in data["solvers"]:
+
+            rows = FULL_SETTINGS.get(full_key(data["solution"], s["id"]))
+
+            if rows:
+                add_full_rows(s, rows)
+
+    # solvers added in later versions
+    if find_solver(data, "circuit") is None:
+        data["solvers"].insert(
+            0, default_solver(data["solution"], "circuit", data["sim_type"])
+        )
+
+    if find_solver(data, "coil") is None:
+
+        coil = default_solver(data["solution"], "coil", data["sim_type"])
+
+        if coil is not None:
+            data["solvers"].insert(0, coil)
+
+    if find_solver(data, "circout") is None:
+        data["solvers"].append(
+            default_solver(data["solution"], "circout", data["sim_type"])
+        )
+
+    data.setdefault("next_uid", 1)
+
+    # the project still holds the old default of the 3D main solver
+    # (Variable "Potential"): replace it once by the new default
+    main = find_solver(data, "main")
+
+    if main is not None and not data.get("mgdyn3d_default_v2") \
+            and BASE_SOLUTION.get(data["solution"], data["solution"]) \
+            == "mgdyn":
+
+        have = {o["key"].strip().lower(): o["value"].strip()
+                for o in main["options"]}
+
+        if have.get("equation") == 'String "WhitneyAV"' \
+                and have.get("variable") == 'String "Potential"':
+
+            new = default_solver(data["solution"], "main", data["sim_type"])
+
+            if new is not None:
+                new["enabled"] = main["enabled"]
+                data["solvers"][data["solvers"].index(main)] = new
+
+    data["mgdyn3d_default_v2"] = True
+
+    sync_variable(data)
+
+    return data
+
+
+def save_data(doc, data):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    if obj is None:
+
+        obj = doc.addObject("App::FeaturePython", DATA_OBJECT)
+
+        obj.addProperty(
+            "App::PropertyString", "SolverData", "Elmer",
+            "Solver settings (JSON)"
+        )
+
+        obj.Label = "Solver settings"
+
+        get_group(doc).addObject(obj)
+
+    obj.SolverData = json.dumps(data)
+
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def entity_label(e):
+    return clean_name(e.Label)
+
+
+def get_surface_entities(doc):
+
+    ents = [
+        o for o in doc.Objects
+        if ENTITY_TYPE_PROP in o.PropertiesList
+        and getattr(o, ENTITY_TYPE_PROP) == "Surface"
+    ]
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def read_machine_params(doc):
+    """(pole pairs, stack length in m) from the machine spreadsheet."""
+
+    for sheet in doc.Objects:
+
+        if sheet.TypeId != "Spreadsheet::Sheet":
+            continue
+
+        try:
+
+            if not sheet.getCellFromAlias(ALIAS_POLE_PAIRS):
+                continue
+
+            pp = float(getattr(sheet.get(ALIAS_POLE_PAIRS), "Value",
+                               sheet.get(ALIAS_POLE_PAIRS)))
+
+            l_m = None
+
+            if sheet.getCellFromAlias(ALIAS_STACK):
+
+                v = sheet.get(ALIAS_STACK)
+
+                l_m = float(getattr(v, "Value", v)) * 1e-3     # mm -> m
+
+            return pp, l_m
+
+        except Exception:
+            continue
+
+    return None
+
+
+def potential_name(data):
+    """Name of the potential: the Variable of the main solver (A, ...)."""
+
+    main = find_solver(data, "main")
+
+    if main is not None:
+
+        for o in main["options"]:
+
+            if o["key"].strip().lower() == "variable" and o["on"]:
+
+                v = o["value"].strip()
+
+                m = re.search(r'"([^"]*)"', v)
+
+                text = m.group(1) if m else re.sub(
+                    r"^string\s+", "", v, flags=re.I)
+
+                text = text.split("[")[0].strip()
+
+                if text:
+                    return text
+
+    return "A"
+
+
+def sync_variable(data):
+    """
+    The name of the potential is used everywhere: when the Variable of the
+    main solver changes, the post solver (Potential Variable), the loss
+    solver (Target Variable) and the scalar output (Variable N) follow.
+    Returns True when something changed.
+    """
+
+    name = potential_name(data)
+
+    prev = data.get("potential_var", "Potential")
+
+    changed = False
+
+    def plain(v):
+        m = re.search(r'"([^"]*)"', v)
+        return (m.group(1) if m else re.sub(
+            r"^string\s+", "", v.strip(), flags=re.I)).strip()
+
+    for s in data["solvers"]:
+
+        if s["id"] == "main":
+            continue
+
+        for o in s["options"]:
+
+            key = o["key"].strip().lower()
+
+            if key == "potential variable":
+                new = 'String "%s"' % name
+
+            elif key == "target variable" and plain(o["value"]) == prev:
+                new = '"%s"' % name
+
+            elif re.fullmatch(r"variable \d+", key) \
+                    and plain(o["value"]) == prev:
+                new = 'String "%s"' % name
+
+            else:
+                continue
+
+            if o["value"] != new:
+                o["value"] = new
+                changed = True
+
+    data["potential_var"] = name
+
+    return changed
+
+
+def option_text(o):
+    return o["key"] + " = " + o["value"] if o["value"] else o["key"]
+
+
+# ------------------------------------------------------------
+# FILES
+# ------------------------------------------------------------
+
+def write_solver_files(data, folder, labels_of):
+    """Writes the files. Returns the number of solver files."""
+
+    os.makedirs(folder, exist_ok=True)
+
+    with open(os.path.join(folder, "parameters.sif"), "w") as f:
+        f.write("! Generated by ElmerSolver.FCMacro\n")
+        f.write(parameters_text(data))
+
+    with open(os.path.join(folder, "simulation.sif"), "w") as f:
+        f.write("! Generated by ElmerSolver.FCMacro\n")
+        f.write("\n".join(simulation_lines(data)) + "\n")
+
+    info = []
+
+    for s, lines, active in ordered_solvers(data):
+
+        fname = clean_name(s["title"].split(" (")[0]) + ".sif"
+
+        with open(os.path.join(folder, fname), "w") as f:
+            f.write("! Generated by ElmerSolver.FCMacro\n")
+            f.write("\n".join(lines) + "\n")
+
+        info.append({
+            "id": s["id"],
+            "title": s["title"],
+            "role": s["role"],
+            "equation": equation_name(s),
+            "active_in": active,
+            "file": fname,
+            "lines": "\n".join(lines) + "\n",
+        })
+
+    with open(os.path.join(folder, "solvers.json"), "w") as f:
+
+        json.dump({
+            "solution": data["solution"],
+            "potential_variable": potential_name(data),
+            "simulation_type": data["sim_type"],
+            "parameters": [
+                {"name": n, "value": v, "comment": c}
+                for n, v, c in data["params"]
+            ],
+            "simulation_lines": "\n".join(simulation_lines(data)) + "\n",
+            "solvers": info,
+            "equations": equations_info(data),
+            "loss_bodies": [labels_of(e) for e in data["loss_entities"]],
+        }, f, indent=2)
+
+    return len(info)
+
+
+def preview_text(data):
+
+    out = "! ---- parameters\n" + parameters_text(data)
+
+    out += "\nSimulation\n" + "\n".join(simulation_lines(data)) + "\nEnd\n"
+
+    for n, (s, lines, active) in enumerate(ordered_solvers(data), start=1):
+
+        out += "\n! active in: %s\nSolver %d\n%s\nEnd\n" % (
+            {"all": "all bodies", "loss": "loss bodies only",
+             "coils": "coil bodies only",
+             "none": "no equation"}.get(active, str(active)),
+            n, "\n".join(lines)
+        )
+
+    eq = equations_info(data)
+
+    out += "\n! Equation 1: %s\n! Equation 2 (loss bodies): %s\n" % (
+        ", ".join(eq["base"]), ", ".join(eq["loss"])
+    )
+
+    return out
+
+
+# ------------------------------------------------------------
+# SMALL DIALOGS / WIDGETS
+# ------------------------------------------------------------
+
+class CatalogDialog(QtWidgets.QDialog):
+    """Pick a keyword of the catalog."""
+
+    def __init__(self, parent):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Add an option")
+        self.setMinimumSize(640, 520)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter (e.g. linear, fourier, nonlinear)")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        lay.addWidget(self.filter)
+
+        self.list = QtWidgets.QListWidget()
+
+        for group, key, default, note in SOLVER_CATALOG:
+
+            text = "%s = %s      [%s]" % (key, default, group)
+
+            if note:
+                text += "   " + note
+
+            item = QtWidgets.QListWidgetItem(text)
+            item.setData(QtCore.Qt.UserRole, (key, default))
+            self.list.addItem(item)
+
+        self.list.itemDoubleClicked.connect(lambda _i: self.accept())
+
+        lay.addWidget(self.list, 1)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        lay.addWidget(buttons)
+
+    def apply_filter(self):
+
+        text = self.filter.text().strip().lower()
+
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def chosen(self):
+
+        item = self.list.currentItem()
+
+        return item.data(QtCore.Qt.UserRole) if item is not None else None
+
+
+class SolverEditor(QtWidgets.QWidget):
+    """Table of keywords of one solver: on / keyword / value."""
+
+    def __init__(self, on_change, get_default=None):
+
+        super().__init__()
+
+        self.on_change = on_change          # called after every edit
+        self.get_default = get_default      # (solver id) -> default solver
+        self.solver = None
+        self.loading = False
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        self.title = QtWidgets.QLabel("")
+        self.title.setStyleSheet("font-weight:bold;")
+        lay.addWidget(self.title)
+
+        self.enabled = QtWidgets.QCheckBox(
+            "Solver active (written to the sif)"
+        )
+        self.enabled.stateChanged.connect(self.collect)
+        lay.addWidget(self.enabled)
+
+        self.table = QtWidgets.QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["On", "Keyword", "Value"])
+        self.table.verticalHeader().setVisible(False)
+
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
+        header.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        self.table.setColumnWidth(1, 330)
+
+        self.table.itemChanged.connect(self.collect)
+
+        lay.addWidget(self.table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        add_cat = QtWidgets.QPushButton("Add option...")
+        add_cat.setToolTip("Choose from the catalog of Elmer keywords")
+        add_cat.clicked.connect(self.add_from_catalog)
+
+        add_blank = QtWidgets.QPushButton("Add blank row")
+        add_blank.clicked.connect(self.add_blank)
+
+        remove = QtWidgets.QPushButton("Remove row")
+        remove.clicked.connect(self.remove_row)
+
+        row.addWidget(add_cat)
+        row.addWidget(add_blank)
+        row.addWidget(remove)
+
+        if get_default is not None:
+            reset = QtWidgets.QPushButton("Reset to defaults")
+            reset.clicked.connect(self.reset)
+            row.addWidget(reset)
+
+        lay.addLayout(row)
+
+        lay.addWidget(QtWidgets.QLabel("Generated lines:"))
+
+        self.preview = QtWidgets.QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        self.preview.setMaximumHeight(120)
+
+        lay.addWidget(self.preview)
+
+    # --------------------------------------------------------
+
+    def load(self, solver_dict):
+
+        self.solver = solver_dict
+
+        self.branch = ""
+
+        self.loading = True
+
+        self.table.setRowCount(0)
+
+        if solver_dict is None:
+
+            self.title.setText("")
+            self.enabled.setChecked(False)
+            self.loading = False
+
+            self.setEnabled(False)
+
+            self.preview.setPlainText("")
+
+            return
+
+        self.setEnabled(True)
+
+        self.title.setText(solver_dict["title"])
+        self.enabled.setChecked(bool(solver_dict["enabled"]))
+
+        for o in solver_dict["options"]:
+            self.add_row(o)
+
+        self.loading = False
+
+        self.branch = self.current_branch()
+
+        self.ensure_value_widgets()
+
+        self.update_preview()
+
+    # --------------------------------------------------------
+
+    def ensure_value_widgets(self):
+        """Drop-down (still editable) for the keywords with known values."""
+
+        if self.solver is None:
+            return
+
+        t = self.table
+
+        sid = self.solver["id"]
+
+        # Direct: only the direct keywords;  Iterative: only the iterative
+        # ones (the hidden rows are not written)
+        skip = inactive_linear_keys([
+            {"key": t.item(r, 1).text() if t.item(r, 1) else "",
+             "value": t.item(r, 2).text() if t.item(r, 2) else "",
+             "on": bool(t.item(r, 0)) and
+             t.item(r, 0).checkState() == QtCore.Qt.Checked}
+            for r in range(t.rowCount())
+        ])
+
+        for r in range(t.rowCount()):
+
+            k = t.item(r, 1)
+
+            t.setRowHidden(
+                r, bool(k) and k.text().strip().lower() in skip)
+
+        for r in range(t.rowCount()):
+
+            key_item = t.item(r, 1)
+            val_item = t.item(r, 2)
+
+            if key_item is None or val_item is None:
+                continue
+
+            choices = choices_for(key_item.text(), sid)
+
+            widget = t.cellWidget(r, 2)
+
+            if choices and widget is None:
+
+                combo = QtWidgets.QComboBox()
+                combo.setEditable(True)
+
+                combo.blockSignals(True)
+                combo.addItems(choices)
+                combo.setEditText(val_item.text())
+                combo.blockSignals(False)
+
+                combo.currentTextChanged.connect(
+                    lambda text, item=val_item: self.on_choice(item, text)
+                )
+
+                t.setCellWidget(r, 2, combo)
+
+            elif not choices and widget is not None:
+
+                t.removeCellWidget(r, 2)
+
+            elif choices and widget is not None \
+                    and widget.currentText() != val_item.text():
+
+                widget.blockSignals(True)
+                widget.setEditText(val_item.text())
+                widget.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def on_choice(self, item, text):
+
+        if self.loading:
+            return
+
+        item.setText(text)
+
+    # --------------------------------------------------------
+
+    def add_row(self, o):
+
+        t = self.table
+
+        r = t.rowCount()
+
+        t.insertRow(r)
+
+        on = QtWidgets.QTableWidgetItem("")
+        on.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+        on.setCheckState(QtCore.Qt.Checked if o["on"] else QtCore.Qt.Unchecked)
+
+        t.setItem(r, 0, on)
+        t.setItem(r, 1, QtWidgets.QTableWidgetItem(o["key"]))
+        t.setItem(r, 2, QtWidgets.QTableWidgetItem(o["value"]))
+
+    # --------------------------------------------------------
+
+    def collect(self, *args):
+
+        if self.loading or self.solver is None:
+            return
+
+        self.follow_linear_branch()
+
+        options = []
+
+        for r in range(self.table.rowCount()):
+
+            options.append({
+                "on": self.table.item(r, 0).checkState() == QtCore.Qt.Checked,
+                "key": self.table.item(r, 1).text().strip(),
+                "value": self.table.item(r, 2).text().strip(),
+            })
+
+        self.solver["options"] = options
+        self.solver["enabled"] = self.enabled.isChecked()
+
+        self.ensure_value_widgets()
+
+        self.update_preview()
+
+        self.on_change()
+
+    # --------------------------------------------------------
+
+    def current_branch(self):
+
+        t = self.table
+
+        branch = ""
+
+        for r in range(t.rowCount()):
+
+            k, v, on = t.item(r, 1), t.item(r, 2), t.item(r, 0)
+
+            if k and v and on and k.text().strip().lower() == \
+                    "linear system solver" \
+                    and on.checkState() == QtCore.Qt.Checked:
+                branch = v.text().lower().replace('"', "").replace(
+                    "string", "").strip()
+
+        return branch
+
+    # --------------------------------------------------------
+
+    def follow_linear_branch(self):
+        """
+        Linear System Solver changed to Direct / Iterative: the row of the
+        method of that branch is switched on (the other branch's rows are
+        hidden and not written).
+        """
+
+        t = self.table
+
+        branch = self.current_branch()
+
+        previous = self.branch
+
+        self.branch = branch
+
+        if branch == previous or branch not in ("direct", "iterative"):
+            return
+
+        wanted = "linear system direct method" if branch == "direct" \
+            else "linear system iterative method"
+
+        self.loading = True
+
+        for r in range(t.rowCount()):
+
+            k, on = t.item(r, 1), t.item(r, 0)
+
+            if k and on and k.text().strip().lower() == wanted:
+                on.setCheckState(QtCore.Qt.Checked)
+
+        self.loading = False
+
+    # --------------------------------------------------------
+
+    def update_preview(self):
+
+        if self.solver is None:
+            return
+
+        self.preview.setPlainText("\n".join(solver_lines(self.solver)))
+
+    # --------------------------------------------------------
+
+    def add_from_catalog(self):
+
+        if self.solver is None:
+            return
+
+        dlg = CatalogDialog(self)
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        chosen = dlg.chosen()
+
+        if chosen is None:
+            return
+
+        key, default = chosen
+
+        self.loading = True
+        self.add_row({"on": True, "key": key, "value": default})
+        self.loading = False
+
+        self.table.scrollToBottom()
+
+        self.collect()
+
+    # --------------------------------------------------------
+
+    def add_blank(self):
+
+        if self.solver is None:
+            return
+
+        self.loading = True
+        self.add_row({"on": True, "key": "", "value": ""})
+        self.loading = False
+
+        self.table.scrollToBottom()
+        self.table.setCurrentCell(self.table.rowCount() - 1, 1)
+
+        self.collect()
+
+    # --------------------------------------------------------
+
+    def remove_row(self):
+
+        r = self.table.currentRow()
+
+        if r >= 0:
+            self.table.removeRow(r)
+            self.collect()
+
+    # --------------------------------------------------------
+
+    def reset(self):
+
+        if self.solver is None or self.get_default is None:
+            return
+
+        default = self.get_default(self.solver["id"])
+
+        if default is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Reset", "Replace the options of '%s' by the defaults?"
+            % self.solver["title"]
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.solver["options"] = default["options"]
+
+        self.load(self.solver)
+
+        self.on_change()
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+class SolverDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Solver")
+        self.setMinimumSize(1100, 800)
+
+        self.data = load_data(self.doc())
+
+        self.loading = False
+        self.code_loaded = None
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Solver")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(QtWidgets.QLabel("Project folder:"))
+
+        self.project_dir = QtWidgets.QLineEdit(
+            default_project_dir(self.doc())
+        )
+        self.project_dir.editingFinished.connect(self.store_settings)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        row.addWidget(self.project_dir, 1)
+        row.addWidget(browse)
+
+        layout.addLayout(row)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        self.tabs.addTab(self.build_simulation_tab(), "Simulation")
+        self.tabs.addTab(self.build_solvers_tab(), "Solvers")
+        self.tabs.addTab(self.build_loss_tab(), "Loss")
+        self.tabs.addTab(self.build_results_tab(), "Results")
+        self.tabs.addTab(self.build_code_tab(), "Code")
+
+        layout.addWidget(self.tabs, 1)
+
+        bottom = QtWidgets.QHBoxLayout()
+
+        prev_b = QtWidgets.QPushButton("Preview everything")
+        prev_b.clicked.connect(self.preview_all)
+
+        write_b = QtWidgets.QPushButton("Write solver files")
+        write_b.setMinimumHeight(36)
+        write_b.clicked.connect(self.write_files)
+
+        close_b = QtWidgets.QPushButton("Close")
+        close_b.clicked.connect(self.close)
+
+        bottom.addWidget(prev_b)
+        bottom.addWidget(write_b, 1)
+        bottom.addWidget(close_b)
+
+        layout.addLayout(bottom)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        self.load_simulation()
+        self.refresh_solver_list()
+        self.refresh_loss()
+        self.refresh_results()
+        self.refresh_code_list()
+
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+
+    def project_folder(self):
+
+        folder = os.path.expanduser(self.project_dir.text().strip())
+
+        if not folder:
+            raise RuntimeError("Please set the project folder.")
+
+        return folder
+
+    # --------------------------------------------------------
+
+    def store_settings(self):
+
+        get_group(self.doc()).ProjectDir = self.project_dir.text().strip()
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def persist(self):
+
+        changed = sync_variable(self.data)
+
+        save_data(self.doc(), self.data)
+
+        if changed:
+            # the other solvers got the new name of the potential: show it
+            QtCore.QTimer.singleShot(0, self.reload_editors)
+
+    # --------------------------------------------------------
+
+    def reload_editors(self):
+
+        item = self.solver_list.currentItem()
+
+        if item is not None:
+            self.on_solver_selected(item, None)
+
+        self.refresh_results()
+
+    # --------------------------------------------------------
+
+    def default_for(self, sid):
+
+        return default_solver(
+            self.data["solution"], sid, self.data["sim_type"]
+        )
+
+    # ========================================================
+    # TAB 1: SIMULATION
+    # ========================================================
+
+    def build_simulation_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        # solution + simulation type
+
+        box = QtWidgets.QGroupBox("Solution and simulation type")
+        form = QtWidgets.QFormLayout(box)
+
+        self.sol_combo = QtWidgets.QComboBox()
+
+        for key, label, _coord in SOLUTIONS:
+            self.sol_combo.addItem(label, key)
+
+        self.sol_combo.activated.connect(self.on_solution_changed)
+
+        self.type_combo = QtWidgets.QComboBox()
+
+        for key, label in SIM_TYPES:
+            self.type_combo.addItem(label, key)
+
+        self.type_combo.currentIndexChanged.connect(self.on_sim_edited)
+        self.type_combo.activated.connect(self.on_study_changed)
+
+        form.addRow("Solution (equation):", self.sol_combo)
+        form.addRow("Simulation type:", self.type_combo)
+
+        left.addWidget(box)
+
+        # general
+
+        box = QtWidgets.QGroupBox("General")
+        form = QtWidgets.QFormLayout(box)
+
+        self.max_output = QtWidgets.QSpinBox()
+        self.max_output.setRange(0, 32)
+        self.max_output.valueChanged.connect(self.on_sim_edited)
+
+        self.coord_system = QtWidgets.QComboBox()
+        self.coord_system.setEditable(True)
+        self.coord_system.addItems(COORD_SYSTEMS)
+        self.coord_system.currentTextChanged.connect(self.on_sim_edited)
+
+        self.coord_mapping = QtWidgets.QLineEdit()
+        self.coord_mapping.textChanged.connect(self.on_sim_edited)
+
+        self.coord_scaling = QtWidgets.QLineEdit()
+        self.coord_scaling.setToolTip(
+            "0.001: the mesh is in mm, the sif is in SI units"
+        )
+        self.coord_scaling.textChanged.connect(self.on_sim_edited)
+
+        self.use_names = QtWidgets.QCheckBox("Use Mesh Names")
+        self.use_names.stateChanged.connect(self.on_sim_edited)
+
+        self.circuit_depth = QtWidgets.QLineEdit()
+        self.circuit_depth.setPlaceholderText("e.g. l   (empty = not written)")
+        self.circuit_depth.setToolTip(
+            "Circuit Model Depth: the length of the machine for 2D models "
+            "with circuits [m]; a parameter or an expression"
+        )
+        self.circuit_depth.textChanged.connect(self.on_sim_edited)
+
+        self.time_period = QtWidgets.QLineEdit()
+        self.time_period.setPlaceholderText("optional, e.g. 1/f")
+        self.time_period.setToolTip("Time Period [s]: number or expression")
+        self.time_period.textChanged.connect(self.on_sim_edited)
+
+        self.output_intervals = QtWidgets.QLineEdit()
+        self.output_intervals.setToolTip(
+            "Output Intervals: results are saved every n-th step"
+        )
+        self.output_intervals.textChanged.connect(self.on_sim_edited)
+
+        form.addRow("Max output level:", self.max_output)
+        form.addRow("Coordinate system:", self.coord_system)
+        form.addRow("Coordinate mapping:", self.coord_mapping)
+        form.addRow("Coordinate scaling:", self.coord_scaling)
+        form.addRow(self.use_names)
+        form.addRow("Circuit model depth:", self.circuit_depth)
+        form.addRow("Time period [s]:", self.time_period)
+
+        self.output_label = QtWidgets.QLabel("Output intervals:")
+        form.addRow(self.output_label, self.output_intervals)
+
+        left.addWidget(box)
+
+        # transient
+
+        self.transient_box = QtWidgets.QGroupBox("Transient")
+        form = QtWidgets.QFormLayout(self.transient_box)
+
+        self.timestepping = QtWidgets.QComboBox()
+        self.timestepping.addItems(TIMESTEPPING)
+        self.timestepping.currentIndexChanged.connect(self.on_sim_edited)
+
+        self.bdf_order = QtWidgets.QSpinBox()
+        self.bdf_order.setRange(1, 5)
+        self.bdf_order.valueChanged.connect(self.on_sim_edited)
+
+        self.newmark_beta = QtWidgets.QLineEdit()
+        self.newmark_beta.textChanged.connect(self.on_sim_edited)
+
+        self.step_mode = QtWidgets.QComboBox()
+
+        for key, label in STEP_MODES:
+            self.step_mode.addItem(label, key)
+
+        self.step_mode.currentIndexChanged.connect(self.on_sim_edited)
+
+        self.timestep_sizes = QtWidgets.QLineEdit()
+        self.timestep_sizes.setToolTip("Seconds: number or expression")
+        self.timestep_sizes.textChanged.connect(self.on_sim_edited)
+
+        self.timestep_intervals = QtWidgets.QLineEdit()
+        self.timestep_intervals.setToolTip("Number of time steps")
+        self.timestep_intervals.textChanged.connect(self.on_sim_edited)
+
+        self.bdf_row = ("BDF order:", self.bdf_order)
+
+        form.addRow("Timestepping method:", self.timestepping)
+        self.bdf_label = QtWidgets.QLabel("BDF order:")
+        form.addRow(self.bdf_label, self.bdf_order)
+        self.newmark_label = QtWidgets.QLabel("Newmark beta:")
+        form.addRow(self.newmark_label, self.newmark_beta)
+        form.addRow("Step size definition:", self.step_mode)
+        self.step_label = QtWidgets.QLabel("Timestep sizes [s]:")
+        form.addRow(self.step_label, self.timestep_sizes)
+        form.addRow("Timestep intervals:", self.timestep_intervals)
+
+        helper = QtWidgets.QHBoxLayout()
+
+        self.steps_per_period = QtWidgets.QSpinBox()
+        self.steps_per_period.setRange(1, 100000)
+        self.steps_per_period.setValue(100)
+
+        self.periods = QtWidgets.QSpinBox()
+        self.periods.setRange(1, 100000)
+        self.periods.setValue(5)
+
+        fill = QtWidgets.QPushButton("Fill from the frequency")
+        fill.setToolTip(
+            "Timestep sizes = 1/(f*steps), intervals = steps*periods"
+        )
+        fill.clicked.connect(self.fill_timesteps)
+
+        helper.addWidget(QtWidgets.QLabel("steps/period"))
+        helper.addWidget(self.steps_per_period)
+        helper.addWidget(QtWidgets.QLabel("periods"))
+        helper.addWidget(self.periods)
+        helper.addWidget(fill)
+
+        form.addRow(helper)
+
+        left.addWidget(self.transient_box)
+
+        # harmonic / static
+
+        self.harmonic_box = QtWidgets.QGroupBox("Harmonic")
+        form = QtWidgets.QFormLayout(self.harmonic_box)
+
+        self.angular_frequency = QtWidgets.QLineEdit()
+        self.angular_frequency.setToolTip("rad/s: number or expression")
+        self.angular_frequency.textChanged.connect(self.on_sim_edited)
+
+        form.addRow("Angular frequency [rad/s]:", self.angular_frequency)
+
+        left.addWidget(self.harmonic_box)
+
+        self.steady_box = QtWidgets.QGroupBox("Static / harmonic")
+        form = QtWidgets.QFormLayout(self.steady_box)
+
+        self.steady_iterations = QtWidgets.QSpinBox()
+        self.steady_iterations.setRange(1, 1000)
+        self.steady_iterations.setToolTip(
+            "Steady State Max Iterations (written when larger than 1)"
+        )
+        self.steady_iterations.valueChanged.connect(self.on_sim_edited)
+
+        form.addRow("Steady state max iterations:", self.steady_iterations)
+
+        left.addWidget(self.steady_box)
+
+        # scanning (static / harmonic)
+
+        self.scan_box = QtWidgets.QGroupBox("Scanning (static / harmonic)")
+        slay = QtWidgets.QVBoxLayout(self.scan_box)
+
+        self.scanning = QtWidgets.QCheckBox(
+            "Scanning: the steps vary a body force (e.g. the rotor position)"
+        )
+        self.scanning.setToolTip(
+            "Simulation Type = Scanning: the solution is computed for every "
+            "step, with the static or the harmonic equations"
+        )
+        self.scanning.stateChanged.connect(self.on_sim_edited)
+
+        slay.addWidget(self.scanning)
+
+        sform = QtWidgets.QFormLayout()
+
+        self.scan_intervals = QtWidgets.QLineEdit()
+        self.scan_intervals.setToolTip("Timestep Intervals: number of steps")
+        self.scan_intervals.textChanged.connect(self.on_sim_edited)
+
+        self.scan_sizes = QtWidgets.QLineEdit()
+        self.scan_sizes.setToolTip(
+            "Timestep Sizes: increase of the time variable tx per step"
+        )
+        self.scan_sizes.textChanged.connect(self.on_sim_edited)
+
+        self.scan_label_intervals = QtWidgets.QLabel("Number of steps:")
+        self.scan_label_sizes = QtWidgets.QLabel("Time increment per step:")
+
+        sform.addRow(self.scan_label_intervals, self.scan_intervals)
+        sform.addRow(self.scan_label_sizes, self.scan_sizes)
+
+        slay.addLayout(sform)
+
+        self.scan_hint = QtWidgets.QLabel(
+            "The time variable tx takes the value of each step (the "
+            "increment above). Use it in a body force, e.g. a rotor that "
+            "turns 5 degrees per step: Code motion with  Mesh Rotate 3 = "
+            "Variable time,  Real MATC \"5*tx\"  -  or a constant Rotation "
+            "with speed = 5/6 rpm when the increment is 1 (angle = "
+            "6*rpm*tx). Output intervals work as in transient runs."
+        )
+        self.scan_hint.setWordWrap(True)
+
+        slay.addWidget(self.scan_hint)
+
+        left.addWidget(self.scan_box)
+
+        # output files
+
+        self.files_box = QtWidgets.QGroupBox("Output files (optional)")
+        fform = QtWidgets.QFormLayout(self.files_box)
+
+        self.output_file = QtWidgets.QLineEdit()
+        self.post_file = QtWidgets.QLineEdit()
+        self.solver_input_file = QtWidgets.QLineEdit()
+
+        for w in (self.output_file, self.post_file, self.solver_input_file):
+            w.setPlaceholderText("empty = not written")
+            w.textChanged.connect(self.on_sim_edited)
+
+        self.output_caller = QtWidgets.QComboBox()
+        self.output_caller.addItems(OUTPUT_CALLER_CHOICES)
+        self.output_caller.currentIndexChanged.connect(self.on_sim_edited)
+
+        fform.addRow("Output File:", self.output_file)
+        fform.addRow("Post File:", self.post_file)
+        fform.addRow("Solver Input File:", self.solver_input_file)
+        fform.addRow("Output Caller:", self.output_caller)
+
+        left.addWidget(self.files_box)
+
+        left.addStretch(1)
+
+        # ---- right: parameters, extra, preview -----------------------
+
+        right = QtWidgets.QVBoxLayout()
+
+        box = QtWidgets.QGroupBox("Parameters ($ name = value in the sif)")
+        play = QtWidgets.QVBoxLayout(box)
+
+        self.param_table = QtWidgets.QTableWidget(0, 3)
+        self.param_table.setHorizontalHeaderLabels(
+            ["Name", "Value", "Comment"]
+        )
+        self.param_table.verticalHeader().setVisible(False)
+        self.param_table.horizontalHeader().setStretchLastSection(True)
+        self.param_table.itemChanged.connect(self.on_params_edited)
+        self.param_table.setMinimumHeight(150)
+
+        play.addWidget(self.param_table)
+
+        prow = QtWidgets.QHBoxLayout()
+
+        padd = QtWidgets.QPushButton("Add")
+        padd.clicked.connect(self.param_add)
+
+        prem = QtWidgets.QPushButton("Remove")
+        prem.clicked.connect(self.param_remove)
+
+        pread = QtWidgets.QPushButton("Read pp and l from the machine")
+        pread.setToolTip(
+            "Pole pairs and stack length of the geometry spreadsheet "
+            "(MachineGeometry macro)"
+        )
+        pread.clicked.connect(self.param_read_machine)
+
+        prow.addWidget(padd)
+        prow.addWidget(prem)
+        prow.addWidget(pread)
+
+        play.addLayout(prow)
+
+        right.addWidget(box)
+
+        box = QtWidgets.QGroupBox("Other keywords of the Simulation section")
+        elay = QtWidgets.QVBoxLayout(box)
+
+        crow = QtWidgets.QHBoxLayout()
+
+        self.sim_catalog = QtWidgets.QComboBox()
+
+        for label, text in SIMULATION_CATALOG:
+            self.sim_catalog.addItem(label, text)
+
+        insert = QtWidgets.QPushButton("Insert")
+        insert.clicked.connect(self.insert_sim_keyword)
+
+        crow.addWidget(self.sim_catalog, 1)
+        crow.addWidget(insert)
+
+        elay.addLayout(crow)
+
+        self.sim_extra = QtWidgets.QPlainTextEdit()
+        self.sim_extra.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        self.sim_extra.setMaximumHeight(110)
+        self.sim_extra.textChanged.connect(self.on_sim_edited)
+
+        elay.addWidget(self.sim_extra)
+
+        right.addWidget(box)
+
+        right.addWidget(QtWidgets.QLabel("Generated Simulation section:"))
+
+        self.sim_preview = QtWidgets.QPlainTextEdit()
+        self.sim_preview.setReadOnly(True)
+        self.sim_preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        right.addWidget(self.sim_preview, 1)
+
+        left_widget = QtWidgets.QWidget()
+        left_widget.setLayout(left)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(left_widget)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+
+        main.addWidget(scroll, 1)
+        main.addLayout(right, 1)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def load_simulation(self):
+
+        d = self.data
+        s = d["sim"]
+
+        self.loading = True
+
+        self.sol_combo.setCurrentIndex(
+            max(0, self.sol_combo.findData(d["solution"]))
+        )
+        self.type_combo.setCurrentIndex(
+            max(0, self.type_combo.findData(d["sim_type"]))
+        )
+
+        self.max_output.setValue(s["max_output"])
+        self.coord_system.setCurrentText(s["coord_system"])
+        self.coord_mapping.setText(s["coord_mapping"])
+        self.coord_scaling.setText(s["coord_scaling"])
+        self.use_names.setChecked(bool(s["use_mesh_names"]))
+        self.circuit_depth.setText(s["circuit_depth"])
+
+        self.timestepping.setCurrentText(s["timestepping"])
+        self.bdf_order.setValue(s["bdf_order"])
+        self.newmark_beta.setText(s["newmark_beta"])
+        self.output_intervals.setText(s["output_intervals"])
+        self.timestep_sizes.setText(s["timestep_sizes"])
+        self.timestep_intervals.setText(s["timestep_intervals"])
+
+        self.angular_frequency.setText(s["angular_frequency"])
+        self.steady_iterations.setValue(s["steady_iterations"])
+
+        self.step_mode.setCurrentIndex(
+            max(0, self.step_mode.findData(s["step_mode"]))
+        )
+        self.time_period.setText(s["time_period"])
+        self.scanning.setChecked(bool(s["scanning"]))
+        self.scan_intervals.setText(s["scan_intervals"])
+        self.scan_sizes.setText(s["scan_sizes"])
+
+        self.output_file.setText(s["output_file"])
+        self.post_file.setText(s["post_file"])
+        self.solver_input_file.setText(s["solver_input_file"])
+        self.output_caller.setCurrentIndex(
+            {"": 0, "True": 1, "False": 2}.get(s["output_caller"], 0)
+        )
+
+        self.prev_sim_type = d["sim_type"]
+
+        self.sim_extra.setPlainText(s["extra"])
+
+        self.param_table.setRowCount(0)
+
+        for name, value, comment in d["params"]:
+            self.add_param_row(name, value, comment)
+
+        self.loading = False
+
+        self.update_sim_visibility()
+        self.update_sim_preview()
+
+    # --------------------------------------------------------
+
+    def collect_simulation(self):
+
+        d = self.data
+        s = d["sim"]
+
+        d["solution"] = self.sol_combo.currentData()
+        d["sim_type"] = self.type_combo.currentData()
+
+        s["max_output"] = self.max_output.value()
+        s["coord_system"] = self.coord_system.currentText().strip()
+        s["coord_mapping"] = self.coord_mapping.text().strip() or "1 2 3"
+        s["coord_scaling"] = self.coord_scaling.text().strip() or "1"
+        s["use_mesh_names"] = self.use_names.isChecked()
+        s["circuit_depth"] = self.circuit_depth.text().strip()
+
+        s["timestepping"] = self.timestepping.currentText()
+        s["bdf_order"] = self.bdf_order.value()
+        s["newmark_beta"] = self.newmark_beta.text().strip()
+        s["output_intervals"] = self.output_intervals.text().strip()
+        s["timestep_sizes"] = self.timestep_sizes.text().strip()
+        s["timestep_intervals"] = self.timestep_intervals.text().strip()
+
+        s["angular_frequency"] = self.angular_frequency.text().strip()
+        s["steady_iterations"] = self.steady_iterations.value()
+
+        s["step_mode"] = self.step_mode.currentData()
+        s["time_period"] = self.time_period.text().strip()
+        s["scanning"] = self.scanning.isChecked()
+        s["scan_intervals"] = self.scan_intervals.text().strip()
+        s["scan_sizes"] = self.scan_sizes.text().strip()
+
+        s["output_file"] = self.output_file.text().strip()
+        s["post_file"] = self.post_file.text().strip()
+        s["solver_input_file"] = self.solver_input_file.text().strip()
+        s["output_caller"] = ["", "True", "False"][
+            self.output_caller.currentIndex()
+        ]
+
+        s["extra"] = self.sim_extra.toPlainText()
+
+        params = []
+
+        for r in range(self.param_table.rowCount()):
+
+            cells = [
+                (self.param_table.item(r, c).text()
+                 if self.param_table.item(r, c) else "")
+                for c in range(3)
+            ]
+
+            params.append(cells)
+
+        d["params"] = params
+
+    # --------------------------------------------------------
+
+    def update_sim_visibility(self):
+
+        t = self.type_combo.currentData()
+
+        scanning = self.scanning.isChecked() and t != "transient"
+
+        self.transient_box.setVisible(t == "transient")
+        self.harmonic_box.setVisible(t == "harmonic")
+        self.steady_box.setVisible(t != "transient" and not scanning)
+        self.scan_box.setVisible(t != "transient")
+
+        self.scan_intervals.setEnabled(scanning)
+        self.scan_sizes.setEnabled(scanning)
+
+        is3d = BASE_SOLUTION.get(
+            self.data["solution"], self.data["solution"]) == "mgdyn"
+
+        self.circuit_depth.setEnabled(not is3d)
+        self.circuit_depth.setToolTip(
+            "Not used in 3D." if is3d else
+            "Circuit Model Depth: the length of the machine for 2D models")
+
+        # output intervals: transient and scanning runs
+        show_output = (t == "transient") or scanning
+
+        self.output_label.setVisible(show_output)
+        self.output_intervals.setVisible(show_output)
+
+        mode = self.step_mode.currentData()
+
+        self.step_label.setText({
+            "sizes": "Timestep sizes [s]:",
+            "size": "Timestep size [s]:",
+            "function": "Timestep function of tx:",
+        }.get(mode, "Timestep sizes [s]:"))
+
+        method = self.timestepping.currentText()
+
+        self.bdf_order.setVisible(method == "BDF")
+        self.bdf_label.setVisible(method == "BDF")
+        self.newmark_beta.setVisible(method == "Newmark")
+        self.newmark_label.setVisible(method == "Newmark")
+
+    # --------------------------------------------------------
+
+    def update_sim_preview(self):
+
+        self.sim_preview.setPlainText(
+            "Simulation\n" + "\n".join(simulation_lines(self.data))
+            + "\nEnd\n\n! parameters:\n" + parameters_text(self.data)
+        )
+
+    # --------------------------------------------------------
+
+    def on_sim_edited(self, *args):
+
+        if self.loading:
+            return
+
+        self.collect_simulation()
+        self.update_sim_visibility()
+        self.update_sim_preview()
+        self.persist()
+
+    # --------------------------------------------------------
+
+    def on_solution_changed(self, index):
+        """New solution type: solvers and flags get their defaults."""
+
+        solution = self.sol_combo.currentData()
+
+        if solution == self.data["solution"]:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Solution type",
+            "Replace the main / post solvers and the calculated fields "
+            "by the defaults of '%s'?" % self.sol_combo.currentText()
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+
+            self.loading = True
+            self.sol_combo.setCurrentIndex(
+                max(0, self.sol_combo.findData(self.data["solution"]))
+            )
+            self.loading = False
+
+            return
+
+        self.collect_simulation()
+
+        apply_solution(self.data, solution)
+
+        self.persist()
+
+        self.load_simulation()
+        self.refresh_solver_list()
+        self.refresh_results()
+
+        self.status.setText(
+            "Solution type: %s. Solvers reset to the defaults."
+            % self.sol_combo.currentText()
+        )
+
+    # --------------------------------------------------------
+
+    def on_study_changed(self, index):
+        """New simulation type: solvers get the defaults of that type."""
+
+        new = self.type_combo.currentData()
+
+        old = getattr(self, "prev_sim_type", new)
+
+        if new == old:
+            return
+
+        self.prev_sim_type = new
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Simulation type",
+            "Replace the solver settings by the defaults of the '%s' "
+            "simulation (e.g. the harmonic MagnetoDynamics2D solver and "
+            "the harmonic circuit solvers)?\n\nYour edits of the main, "
+            "post and circuit solvers are lost; result, scalars and loss "
+            "solvers are kept." % self.type_combo.currentText()
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.collect_simulation()
+
+        apply_study_defaults(self.data)
+
+        self.persist()
+
+        self.refresh_solver_list()
+        self.refresh_results()
+
+        self.status.setText(
+            "Solvers reset to the defaults of the %s simulation."
+            % self.type_combo.currentText()
+        )
+
+    # --------------------------------------------------------
+
+    def fill_timesteps(self):
+
+        n = self.steps_per_period.value()
+        p = self.periods.value()
+
+        self.timestep_sizes.setText("1/(f*%d)" % n)
+        self.timestep_intervals.setText("%d*%d" % (n, p))
+
+    # --------------------------------------------------------
+
+    def insert_sim_keyword(self):
+
+        text = self.sim_catalog.currentData()
+
+        if not text:
+            return
+
+        current = self.sim_extra.toPlainText()
+
+        if current and not current.endswith("\n"):
+            current += "\n"
+
+        self.sim_extra.setPlainText(current + text + "\n")
+
+    # --------------------------------------------------------
+    # parameters
+    # --------------------------------------------------------
+
+    def add_param_row(self, name, value, comment):
+
+        t = self.param_table
+
+        r = t.rowCount()
+
+        t.insertRow(r)
+
+        for c, text in enumerate((name, value, comment)):
+            t.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+    # --------------------------------------------------------
+
+    def on_params_edited(self, *args):
+        self.on_sim_edited()
+
+    # --------------------------------------------------------
+
+    def param_add(self):
+
+        self.loading = True
+        self.add_param_row("name", "0", "")
+        self.loading = False
+
+        self.on_sim_edited()
+
+    # --------------------------------------------------------
+
+    def param_remove(self):
+
+        r = self.param_table.currentRow()
+
+        if r >= 0:
+            self.param_table.removeRow(r)
+            self.on_sim_edited()
+
+    # --------------------------------------------------------
+
+    def param_read_machine(self):
+
+        result = read_machine_params(self.doc())
+
+        if result is None:
+            self.status.setText(
+                "No machine spreadsheet found (alias %s)." % ALIAS_POLE_PAIRS
+            )
+            return
+
+        pp, l_m = result
+
+        found = []
+
+        self.loading = True
+
+        for r in range(self.param_table.rowCount()):
+
+            name = self.param_table.item(r, 0).text().strip()
+
+            if name == "pp":
+                self.param_table.item(r, 1).setText("%d" % round(pp))
+                found.append("pp = %d" % round(pp))
+
+            if name == "l" and l_m is not None:
+                self.param_table.item(r, 1).setText("%.6g" % l_m)
+                found.append("l = %.6g m" % l_m)
+
+        self.loading = False
+
+        self.on_sim_edited()
+
+        self.status.setText("From the machine: " + ", ".join(found))
+
+    # ========================================================
+    # TAB 2: SOLVERS
+    # ========================================================
+
+    def build_solvers_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Solvers of the solution type:"))
+
+        self.solver_list = QtWidgets.QListWidget()
+        self.solver_list.currentItemChanged.connect(self.on_solver_selected)
+        left.addWidget(self.solver_list, 1)
+
+        reset_all = QtWidgets.QPushButton("Reset all to defaults")
+        reset_all.clicked.connect(self.reset_all_solvers)
+
+        left.addWidget(reset_all)
+
+        self.show_all_check = QtWidgets.QCheckBox(
+            "Show all keywords of the lists (switched-off rows)"
+        )
+        self.show_all_check.setToolTip(
+            "Adds every keyword of the solver lists as a switched-off row, "
+            "with a typical value. Unticked: only the default rows are "
+            "shown (the keywords stay available with 'Add option')."
+        )
+        self.show_all_check.setChecked(bool(self.data.get("show_all", False)))
+        self.show_all_check.stateChanged.connect(self.on_show_all)
+
+        left.addWidget(self.show_all_check)
+
+        hint = QtWidgets.QLabel(
+            "Every option is a row: switch it on or off, edit the value, "
+            "or add one from the catalog of Elmer keywords. The values are "
+            "written as they are (e.g.  Real 1e-6,  Logical True)."
+        )
+        hint.setWordWrap(True)
+
+        left.addWidget(hint)
+
+        self.solver_editor = SolverEditor(self.persist, self.default_for)
+
+        main.addLayout(left, 1)
+        main.addWidget(self.solver_editor, 3)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_solver_list(self):
+
+        self.solver_list.blockSignals(True)
+        self.solver_list.clear()
+
+        for s in self.data["solvers"]:
+
+            if s["role"] in ("coil", "circuit", "main", "post", "extra"):
+
+                item = QtWidgets.QListWidgetItem(s["title"])
+                item.setData(QtCore.Qt.UserRole, s["id"])
+                self.solver_list.addItem(item)
+
+        self.solver_list.blockSignals(False)
+
+        if self.solver_list.count():
+            self.solver_list.setCurrentRow(0)
+            self.on_solver_selected(self.solver_list.currentItem(), None)
+        else:
+            self.solver_editor.load(None)
+
+    # --------------------------------------------------------
+
+    def on_solver_selected(self, current, previous):
+
+        if current is None:
+            self.solver_editor.load(None)
+            return
+
+        self.solver_editor.load(
+            find_solver(self.data, current.data(QtCore.Qt.UserRole))
+        )
+
+    # --------------------------------------------------------
+
+    def on_show_all(self, *args):
+
+        on = self.show_all_check.isChecked()
+
+        self.data["show_all"] = on
+
+        SHOW_ALL["on"] = on
+
+        for s in self.data["solvers"]:
+
+            if on:
+
+                rows = FULL_SETTINGS.get(
+                    full_key(self.data["solution"], s["id"])
+                )
+
+                if rows:
+                    add_full_rows(s, rows)
+
+            else:
+
+                remove_full_rows(s)
+
+        self.persist()
+
+        self.refresh_solver_list()
+        self.refresh_loss()
+        self.refresh_results()
+
+        self.status.setText(
+            "All keywords of the lists are shown." if on
+            else "Only the default rows are shown."
+        )
+
+    # --------------------------------------------------------
+
+    def reset_all_solvers(self):
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Reset",
+            "Replace the circuit, main and post solvers by the defaults?"
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        keep = [s for s in self.data["solvers"]
+                if s["id"] in ("result", "scalars", "loss", "circout")]
+
+        self.data["solvers"] = default_solvers(
+            self.data["solution"], self.data["sim_type"]
+        ) + keep
+
+        self.persist()
+
+        self.refresh_solver_list()
+
+    # ========================================================
+    # TAB 3: LOSS
+    # ========================================================
+
+    def build_loss_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        info = QtWidgets.QLabel(
+            "The loss solver (FourierLoss) is added to the sif, and its "
+            "Equation (\"Equation 2\") is given to the bodies ticked "
+            "below, e.g. the iron of the rotor and the stator. The loss "
+            "coefficients (C1, C2, C3) are written in the materials "
+            "(ElmerMaterials, tab Core loss: kh, ke, ka). The exponents "
+            "below must match them (a1, b1 = hysteresis, a2, b2 = eddy "
+            "currents, a3, b3 = excess)."
+        )
+        info.setWordWrap(True)
+
+        left.addWidget(info)
+
+        box = QtWidgets.QGroupBox("Bodies with the loss equation")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        frow = QtWidgets.QHBoxLayout()
+
+        self.loss_filter = QtWidgets.QLineEdit()
+        self.loss_filter.setPlaceholderText("Filter (e.g. core)")
+        self.loss_filter.textChanged.connect(self.apply_loss_filter)
+
+        all_b = QtWidgets.QPushButton("Tick shown")
+        all_b.clicked.connect(lambda: self.loss_bulk(True))
+
+        none_b = QtWidgets.QPushButton("Untick shown")
+        none_b.clicked.connect(lambda: self.loss_bulk(False))
+
+        frow.addWidget(self.loss_filter, 1)
+        frow.addWidget(all_b)
+        frow.addWidget(none_b)
+
+        blay.addLayout(frow)
+
+        self.loss_entities = QtWidgets.QListWidget()
+        self.loss_entities.itemChanged.connect(self.on_loss_entity_toggled)
+        self.loss_entities.currentItemChanged.connect(self.highlight_item)
+
+        blay.addWidget(self.loss_entities)
+
+        left.addWidget(box, 1)
+
+        self.loss_editor = SolverEditor(self.persist, self.default_for)
+
+        main.addLayout(left, 1)
+        main.addWidget(self.loss_editor, 2)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_loss(self):
+
+        self.loss_editor.load(find_solver(self.data, "loss"))
+
+        doc = self.doc()
+
+        self.loss_entities.blockSignals(True)
+        self.loss_entities.clear()
+
+        for e in get_surface_entities(doc):
+
+            item = QtWidgets.QListWidgetItem(entity_label(e))
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked if e.Name in self.data["loss_entities"]
+                else QtCore.Qt.Unchecked
+            )
+            item.setData(QtCore.Qt.UserRole, e.Name)
+            self.loss_entities.addItem(item)
+
+        self.loss_entities.blockSignals(False)
+
+        if self.loss_entities.count() == 0:
+            self.loss_entities.addItem(
+                "No Surface entities yet: create them with "
+                "ElmerEntities.FCMacro."
+            )
+            self.loss_entities.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.apply_loss_filter()
+
+    # --------------------------------------------------------
+
+    def apply_loss_filter(self):
+
+        text = self.loss_filter.text().strip().lower()
+
+        for i in range(self.loss_entities.count()):
+            item = self.loss_entities.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    # --------------------------------------------------------
+
+    def set_loss_entity(self, name, on):
+
+        ents = self.data["loss_entities"]
+
+        if on and name not in ents:
+            ents.append(name)
+
+        if not on and name in ents:
+            ents.remove(name)
+
+    # --------------------------------------------------------
+
+    def on_loss_entity_toggled(self, item):
+
+        name = item.data(QtCore.Qt.UserRole)
+
+        if not name:
+            return
+
+        self.set_loss_entity(name, item.checkState() == QtCore.Qt.Checked)
+
+        self.persist()
+
+    # --------------------------------------------------------
+
+    def loss_bulk(self, on):
+
+        for i in range(self.loss_entities.count()):
+
+            item = self.loss_entities.item(i)
+
+            name = item.data(QtCore.Qt.UserRole)
+
+            if item.isHidden() or not name:
+                continue
+
+            self.set_loss_entity(name, on)
+
+        self.persist()
+
+        self.refresh_loss()
+
+    # --------------------------------------------------------
+
+    def highlight_item(self, current, previous):
+
+        if current is None:
+            return
+
+        name = current.data(QtCore.Qt.UserRole)
+
+        if not name:
+            return
+
+        try:
+
+            ent = self.doc().getObject(name)
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+    # ========================================================
+    # TAB 4: RESULTS
+    # ========================================================
+
+    def build_results_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        self.flags_box = QtWidgets.QGroupBox(
+            "Fields calculated by the post-processing"
+        )
+        self.flags_layout = QtWidgets.QVBoxLayout(self.flags_box)
+
+        flags_scroll = QtWidgets.QScrollArea()
+        flags_scroll.setWidgetResizable(True)
+        flags_scroll.setWidget(self.flags_box)
+
+        left.addWidget(flags_scroll, 1)
+
+        hint = QtWidgets.QLabel(
+            "These keywords are written in the post solver "
+            "(MagnetoDynamicsCalcFields; for electrostatics in the main "
+            "solver). Circuits: the circuit variables are saved by the "
+            "SaveScalars solver on the right; the CircuitsOutput solver "
+            "stores the circuit data (used only when circuits or the "
+            "cage exist)."
+        )
+        hint.setWordWrap(True)
+
+        left.addWidget(hint)
+        left.addStretch(1)
+
+        self.result_tabs = QtWidgets.QTabWidget()
+
+        self.result_editor = SolverEditor(self.persist, self.default_for)
+        self.scalars_editor = SolverEditor(self.persist, self.default_for)
+        self.circout_editor = SolverEditor(self.persist, self.default_for)
+
+        self.result_tabs.addTab(self.result_editor, "ResultOutput")
+        self.result_tabs.addTab(self.scalars_editor, "SaveScalars")
+        self.result_tabs.addTab(self.circout_editor, "CircuitsOutput")
+
+        main.addLayout(left, 1)
+        main.addWidget(self.result_tabs, 2)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_results(self):
+
+        # flags of the solution type
+        while self.flags_layout.count():
+
+            w = self.flags_layout.takeAt(0).widget()
+
+            if w is not None:
+                w.deleteLater()
+
+        self.flag_checks = {}
+
+        last_group = None
+
+        for key, label, _default, target in FLAGS[self.data["solution"]]:
+
+            group = FLAG_GROUPS.get(key, "Other")
+
+            if group != last_group:
+
+                heading = QtWidgets.QLabel("<b>%s</b>" % group)
+                heading.setContentsMargins(0, 6, 0, 0)
+
+                self.flags_layout.addWidget(heading)
+
+                last_group = group
+
+            check = QtWidgets.QCheckBox("%s   (%s)" % (label, key))
+            check.setChecked(bool(self.data["flags"].get(key, False)))
+            check.stateChanged.connect(
+                lambda _s, k=key: self.on_flag_changed(k)
+            )
+
+            self.flags_layout.addWidget(check)
+            self.flag_checks[key] = check
+
+        self.result_editor.load(find_solver(self.data, "result"))
+        self.scalars_editor.load(find_solver(self.data, "scalars"))
+        self.circout_editor.load(find_solver(self.data, "circout"))
+
+    # --------------------------------------------------------
+
+    def on_flag_changed(self, key):
+
+        self.data["flags"][key] = self.flag_checks[key].isChecked()
+
+        self.persist()
+
+    # ========================================================
+    # TAB 5: CODE
+    # ========================================================
+
+    def build_code_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Solvers written as code:"))
+
+        self.code_list = QtWidgets.QListWidget()
+        self.code_list.currentItemChanged.connect(self.on_code_selected)
+        left.addWidget(self.code_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("New", self.code_new),
+            ("Duplicate", self.code_duplicate),
+            ("Delete", self.code_delete),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        right = QtWidgets.QVBoxLayout()
+
+        form = QtWidgets.QFormLayout()
+
+        self.code_name = QtWidgets.QLineEdit()
+        self.code_enabled = QtWidgets.QCheckBox(
+            "Solver active (written to the sif)"
+        )
+        self.code_all = QtWidgets.QCheckBox(
+            "Active in the equation of all bodies"
+        )
+
+        form.addRow("Name:", self.code_name)
+        form.addRow(self.code_enabled)
+        form.addRow(self.code_all)
+
+        right.addLayout(form)
+
+        right.addWidget(QtWidgets.QLabel(
+            "Solver lines (the 'Solver N' line and 'End' are added "
+            "automatically):"
+        ))
+
+        self.code_text = QtWidgets.QPlainTextEdit()
+        self.code_text.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        self.code_text.setPlainText("")
+
+        right.addWidget(self.code_text, 1)
+
+        main.addLayout(left, 1)
+        main.addLayout(right, 3)
+
+        for w in (self.code_name,):
+            w.textChanged.connect(self.on_code_edited)
+
+        for w in (self.code_enabled, self.code_all):
+            w.stateChanged.connect(self.on_code_edited)
+
+        self.code_text.textChanged.connect(self.on_code_edited)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def code_by_uid(self, uid):
+
+        for c in self.data["code"]:
+            if c["uid"] == uid:
+                return c
+
+        return None
+
+    # --------------------------------------------------------
+
+    def refresh_code_list(self, select=None):
+
+        self.code_list.blockSignals(True)
+        self.code_list.clear()
+
+        for c in self.data["code"]:
+            item = QtWidgets.QListWidgetItem(c["name"])
+            item.setData(QtCore.Qt.UserRole, c["uid"])
+            self.code_list.addItem(item)
+
+        self.code_list.blockSignals(False)
+
+        row = 0
+
+        for i in range(self.code_list.count()):
+            if self.code_list.item(i).data(QtCore.Qt.UserRole) == select:
+                row = i
+
+        self.code_loaded = None
+
+        if self.code_list.count():
+            self.code_list.setCurrentRow(row)
+            self.on_code_selected(self.code_list.currentItem(), None)
+        else:
+            self.loading = True
+            self.code_name.setText("")
+            self.code_text.setPlainText("")
+            self.loading = False
+
+    # --------------------------------------------------------
+
+    def on_code_selected(self, current, previous):
+
+        if current is None:
+            self.code_loaded = None
+            return
+
+        c = self.code_by_uid(current.data(QtCore.Qt.UserRole))
+
+        if c is None:
+            return
+
+        self.code_loaded = c["uid"]
+
+        self.loading = True
+        self.code_name.setText(c["name"])
+        self.code_enabled.setChecked(bool(c["enabled"]))
+        self.code_all.setChecked(bool(c["all_bodies"]))
+        self.code_text.setPlainText(c["lines"])
+        self.loading = False
+
+    # --------------------------------------------------------
+
+    def on_code_edited(self, *args):
+
+        if self.loading or self.code_loaded is None:
+            return
+
+        c = self.code_by_uid(self.code_loaded)
+
+        if c is None:
+            return
+
+        c["name"] = clean_name(self.code_name.text()) or c["name"]
+        c["enabled"] = self.code_enabled.isChecked()
+        c["all_bodies"] = self.code_all.isChecked()
+        c["lines"] = self.code_text.toPlainText()
+
+        item = self.code_list.currentItem()
+
+        if item is not None:
+            item.setText(c["name"])
+
+        self.persist()
+
+    # --------------------------------------------------------
+
+    def code_new(self):
+
+        uid = self.data["next_uid"]
+
+        self.data["next_uid"] += 1
+
+        names = set(c["name"] for c in self.data["code"])
+
+        n = 1
+
+        while "Solver%d" % n in names:
+            n += 1
+
+        self.data["code"].append({
+            "uid": uid,
+            "name": "Solver%d" % n,
+            "enabled": True,
+            "all_bodies": True,
+            "lines": "Equation = String \"MyEquation\"\n"
+                     "Procedure = \"MyModule\" \"MySolver\"\n"
+                     "Exec Solver = Always",
+        })
+
+        self.persist()
+
+        self.refresh_code_list(select=uid)
+
+    # --------------------------------------------------------
+
+    def code_duplicate(self):
+
+        c = self.code_by_uid(self.code_loaded)
+
+        if c is None:
+            return
+
+        uid = self.data["next_uid"]
+
+        self.data["next_uid"] += 1
+
+        copy = json.loads(json.dumps(c))
+        copy["uid"] = uid
+        copy["name"] = c["name"] + "_copy"
+
+        self.data["code"].append(copy)
+
+        self.persist()
+
+        self.refresh_code_list(select=uid)
+
+    # --------------------------------------------------------
+
+    def code_delete(self):
+
+        c = self.code_by_uid(self.code_loaded)
+
+        if c is None:
+            return
+
+        self.data["code"].remove(c)
+
+        self.code_loaded = None
+
+        self.persist()
+
+        self.refresh_code_list()
+
+    # ========================================================
+    # PREVIEW / WRITE
+    # ========================================================
+
+    def preview_all(self):
+
+        self.collect_simulation()
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Solver settings (preview)")
+        dlg.setMinimumSize(820, 680)
+
+        lay = QtWidgets.QVBoxLayout(dlg)
+
+        edit = QtWidgets.QPlainTextEdit(preview_text(self.data))
+        edit.setReadOnly(True)
+        edit.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        lay.addWidget(edit)
+
+        lay.addWidget(QtWidgets.QLabel(
+            "The solver numbers shown here are only a preview: the sif "
+            "writer numbers the solvers together with those of the motion."
+        ))
+
+        dlg.exec()
+
+    # --------------------------------------------------------
+
+    def write_files(self):
+
+        try:
+
+            self.collect_simulation()
+            self.persist()
+            self.store_settings()
+
+            errors, warnings = validate(self.data)
+
+            if errors:
+                raise RuntimeError("\n".join(errors))
+
+            doc = self.doc()
+
+            def labels_of(name):
+
+                o = doc.getObject(name)
+
+                return entity_label(o) if o is not None else name
+
+            folder = os.path.join(self.project_folder(), "solver")
+
+            count = write_solver_files(self.data, folder, labels_of)
+
+            msg = (
+                "Simulation, parameters and %d solver(s) written to:\n%s\n"
+                "parameters.sif, simulation.sif, <solver>.sif, "
+                "solvers.json" % (count, folder)
+            )
+
+            if warnings:
+                msg += "\n\nWarning:\n" + "\n".join(warnings)
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(self, "Elmer Solver", msg)
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(self, "Elmer Solver", str(e))
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+            self.collect_simulation()
+            self.persist()
+            self.store_settings()
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Solver",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_solver_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_solver_dialog = SolverDialog(Gui.getMainWindow())
+    Gui._elmer_solver_dialog.show()

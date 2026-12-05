@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1002.4359 1020.99054">
+  <defs>
+    <style>
+      .cls-1{fill:#ffffff}
+      .cls-2{fill:#ffffff;stroke:#142272;stroke-width:40}
+      .cls-3{fill:#3f51b5;stroke:#182776;stroke-width:19.45649}
+      .cls-4{fill:#3366cc;stroke:#ffffff;stroke-width:20.09025}
+    </style>
+  </defs>
+  <title>stck2facse.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path id="shape1" d="M180.43846 0 L821.99738 0 C921.65081 0 1002.4359 80.78503 1002.4359 180.43846 L1002.4359 730.00972 L1002.4359 821.99738 C1002.4359 921.65081 921.65081 1002.4359 821.99738 1002.4359 L180.43846 1002.4359 C80.78503 1002.4359 0 921.65081 0 821.99738 L0 180.43846 C0 80.78503 80.78503 0 180.43846 0 Z" class="cls-1"/>
+    <path id="shape2-1" d="M560.42513 32.43963 L597.09332 440.96598 L119.4621 952.67945 L74.56836 243.52018 Z" class="cls-2"/>
+    <path id="shape2" d="M887.67081 77.61917 L924.339 486.14552 L446.70777 997.85898 L401.81404 288.69971 Z" class="cls-3"/>
+    <path id="shape3" d="M273.93338 576.73976 L474.29285 576.73976 L474.29285 652.44636 L597.09382 537.7394 L474.29285 423.03246 L474.29285 498.73904 L273.93338 498.73904 Z" class="cls-4"/>
+  </g>
+</svg>

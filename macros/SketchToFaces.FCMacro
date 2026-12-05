@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+# SketchToFaces.FCMacro
+# Converts a 2D sketch (or any planar edges) into ALL enclosed faces/regions.
+# Works with splitting lines, grids, overlapping shapes, holes and islands.
+# Usage: select one or more sketches, run the macro.
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+
+# ---------------- Settings ----------------
+FUZZY = 1e-5          # fuzzy tolerance for the split (helps when endpoints are almost touching)
+MIN_AREA = 1e-9       # ignore tiny sliver faces
+MAKE_COMPOUND = False # True = also create one object containing all faces
+# ------------------------------------------
+
+
+def clean_face(f):
+    """Remove dangling internal edges left inside a face, if possible."""
+    try:
+        wires = [w for w in f.Wires if w.isClosed()]
+        if len(wires) != len(f.Wires):
+            nf = Part.makeFace(wires, "Part::FaceMakerBullseye")
+            if nf.Faces and len(nf.Faces) == 1:
+                nf = nf.Faces[0]
+                if nf.isValid() and abs(nf.Area - f.Area) < 1e-6 * max(1.0, f.Area):
+                    return nf
+    except Exception:
+        pass
+    return f
+
+
+def get_local_placement(obj, comp):
+    """Placement that maps the sketch plane to global XY."""
+    if obj.isDerivedFrom("Sketcher::SketchObject"):
+        return obj.Placement
+    pln = comp.findPlane()
+    if pln is None:
+        raise Exception("'{}' is not planar.".format(obj.Label))
+    rot = App.Rotation(App.Vector(0, 0, 1), pln.Axis)
+    return App.Placement(pln.Position, rot)
+
+
+def get_parent_placement(obj):
+    """Placement of the containing Body/Part (so faces land in the right spot)."""
+    try:
+        return obj.getGlobalPlacement().multiply(obj.Placement.inverse())
+    except Exception:
+        return App.Placement()
+
+
+def sketch_to_faces(obj):
+    if not hasattr(obj, "Shape") or obj.Shape.isNull() or not obj.Shape.Edges:
+        raise Exception("'{}' has no edges.".format(obj.Label))
+
+    comp = Part.Compound([e.copy() for e in obj.Shape.Edges])
+    plc = get_local_placement(obj, comp)
+
+    # Move geometry to the XY plane
+    local = comp.copy()
+    local.transformShape(plc.inverse().toMatrix())
+    bb = local.BoundBox
+    if bb.ZLength > 1e-6:
+        raise Exception("'{}' is not planar.".format(obj.Label))
+
+    # Big face behind everything, then split it by all edges
+    m = max(bb.XLength, bb.YLength) * 0.1 + 1.0
+    z = (bb.ZMin + bb.ZMax) / 2.0
+    big = Part.makePlane(bb.XLength + 2 * m, bb.YLength + 2 * m,
+                         App.Vector(bb.XMin - m, bb.YMin - m, z))
+    frame = big.OuterWire
+
+    result, _ = big.generalFuse(local.Edges, FUZZY)
+
+    faces = []
+    for f in result.Faces:
+        if f.Area < MIN_AREA:
+            continue
+        # The piece touching the big frame is the "outside" -> discard
+        if f.distToShape(frame)[0] < 1e-6:
+            continue
+        faces.append(clean_face(f))
+
+    # Back to original position
+    back = get_parent_placement(obj).multiply(plc).toMatrix()
+    for f in faces:
+        f.transformShape(back)
+
+    faces.sort(key=lambda f: f.Area, reverse=True)
+    return faces
+
+
+def main():
+    doc = App.ActiveDocument
+    if doc is None:
+        raise Exception("No active document.")
+    selection = Gui.Selection.getSelection()
+    if not selection:
+        raise Exception("Select a sketch first!")
+
+    for obj in selection:
+        faces = sketch_to_faces(obj)
+        if not faces:
+            App.Console.PrintWarning("{}: no enclosed regions found.\n".format(obj.Label))
+            continue
+
+        group = doc.addObject("App::DocumentObjectGroup", obj.Name + "_Faces")
+        group.Label = obj.Label + " Faces"
+
+        for i, f in enumerate(faces, 1):
+            feat = doc.addObject("Part::Feature", "{}_Face{}".format(obj.Name, i))
+            feat.Label = "{} Face {}".format(obj.Label, i)
+            feat.Shape = f
+            group.addObject(feat)
+
+        if MAKE_COMPOUND:
+            c = doc.addObject("Part::Feature", obj.Name + "_AllFaces")
+            c.Label = obj.Label + " All Faces"
+            c.Shape = Part.Compound(faces)
+            group.addObject(c)
+
+        App.Console.PrintMessage("{}: {} face(s) created.\n".format(obj.Label, len(faces)))
+
+    doc.recompute()
+    Gui.activeDocument().activeView().fitAll()
+
+
+main()

@@ -1,0 +1,1495 @@
+# -*- coding: utf-8 -*-
+# ElmerEntities.FCMacro   (version 2.0 - 2D and 3D, manual)
+#
+# Named entities for Elmer FEM. An entity is either
+#
+#   BODY      the region where materials, excitations ... are assigned
+#               2D: one or more FACES of an object
+#               3D: a whole OBJECT (a solid) selected in the tree
+#   BOUNDARY  the place where boundary conditions are assigned
+#               2D: one or more EDGES
+#               3D: one or more FACES
+#
+# The entities appear in the tree under "Elmer Entities". They are created
+# by hand (you decide what is a body and what is a boundary), one by one
+# or automatically (bar1, bar2, ... by clicking).
+#
+# MESH GROUP: bodies of the same group are meshed together (the solids are
+# fused so that the mesh is conformal where they touch); different groups
+# are meshed separately and united (e.g. stator / rotor with a sliding
+# interface). Empty = the object of the entity (2D: one BooleanFragments
+# object = one group). A boundary without group uses the group of the
+# body of the same object.
+#
+# For the other macros an entity keeps the properties
+#     ElmerEntityType   "Surface" = body,  "Curve" = boundary
+#                       (names of the 2D version, kept for compatibility)
+#     Geometry          link to the object and its faces / edges
+# and has new ones:
+#     ElmerEntityRole   "Body" / "Boundary"
+#     ElmerEntityDim    1 = edge, 2 = face, 3 = solid
+#     MeshGroup, Signature (to check that the geometry did not change)
+
+import json
+import re
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+GROUP_NAME = "ElmerEntities"
+
+TYPE_PROP = "ElmerEntityType"      # "Surface" (body) / "Curve" (boundary)
+ROLE_PROP = "ElmerEntityRole"      # "Body" / "Boundary"
+DIM_PROP = "ElmerEntityDim"        # 1 edge, 2 face, 3 solid
+GEOM_PROP = "Geometry"             # PropertyLinkSub -> (object, ["Face1"...])
+GROUP_PROP = "MeshGroup"
+SIG_PROP = "Signature"             # JSON: geometric signature of the subs
+
+BODY = "Body"
+BOUNDARY = "Boundary"
+
+LEGACY_TYPE = {BODY: "Surface", BOUNDARY: "Curve"}
+
+DIM_TEXT = {1: "edge", 2: "face", 3: "solid"}
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def get_doc():
+    doc = App.ActiveDocument
+    if doc is None:
+        raise RuntimeError("No active document.")
+    return doc
+
+
+def sanitize(name):
+    """Names must be safe for Gmsh / ElmerGrid."""
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", name.strip())
+
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def elem_kind(sub):
+    m = re.search(r"(Face|Edge|Vertex)(\d+)$", sub)
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def get_group(doc):
+    grp = doc.getObject(GROUP_NAME)
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Entities"
+    return grp
+
+
+def get_entities(doc):
+    ents = [o for o in doc.Objects if TYPE_PROP in o.PropertiesList]
+    ents.sort(key=lambda o: natural_key(o.Label))
+    return ents
+
+
+def entity_role(obj):
+    """Role of an entity (also for those of the 2D version)."""
+
+    if ROLE_PROP in obj.PropertiesList and getattr(obj, ROLE_PROP):
+        return getattr(obj, ROLE_PROP)
+
+    return BODY if getattr(obj, TYPE_PROP) == "Surface" else BOUNDARY
+
+
+def entity_geometry(obj):
+    link = getattr(obj, GEOM_PROP, None)
+    if not link or link[0] is None:
+        return None, []
+    return link[0], [s for s in link[1] if s]
+
+
+def entity_group_name(obj):
+    return getattr(obj, GROUP_PROP, "") if GROUP_PROP in obj.PropertiesList \
+        else ""
+
+
+def ensure_props(obj):
+    """Properties of entities created by the 2D version."""
+
+    if ROLE_PROP not in obj.PropertiesList:
+        obj.addProperty("App::PropertyString", ROLE_PROP, "Elmer",
+                        "Body or Boundary")
+        setattr(obj, ROLE_PROP, entity_role(obj))
+
+    if DIM_PROP not in obj.PropertiesList:
+        obj.addProperty("App::PropertyInteger", DIM_PROP, "Elmer",
+                        "1 edge, 2 face, 3 solid")
+        base, subs = entity_geometry(obj)
+        try:
+            setattr(obj, DIM_PROP, classify(entity_role(obj), base, subs)[1])
+        except Exception:
+            setattr(obj, DIM_PROP, 2 if entity_role(obj) == BODY else 1)
+
+    if GROUP_PROP not in obj.PropertiesList:
+        obj.addProperty("App::PropertyString", GROUP_PROP, "Elmer",
+                        "Mesh group (empty = the object of the entity)")
+
+    if SIG_PROP not in obj.PropertiesList:
+        obj.addProperty("App::PropertyString", SIG_PROP, "Elmer",
+                        "Geometric signature (JSON)")
+
+
+# ------------------------------------------------------------
+# GEOMETRY
+# ------------------------------------------------------------
+
+def sub_shape(base, sub):
+    """Shape of an object (sub == '') or of one of its faces / edges."""
+
+    shape = base.Shape
+
+    return shape.getElement(sub) if sub else shape
+
+
+def classify(role, base, subs):
+    """
+    Returns (legacy type, dimension) of an entity, or raises ValueError.
+        Body, whole object : 3 if it has solids, else 2
+        Body, faces        : 2
+        Boundary, edges    : 1
+        Boundary, faces    : 2
+    """
+
+    if base is None or not hasattr(base, "Shape"):
+        raise ValueError("The object has no shape.")
+
+    kinds = set()
+
+    for s in subs:
+
+        k = elem_kind(s)
+
+        if k is None:
+            raise ValueError("Unknown sub-element: " + s)
+
+        kinds.add(k[0])
+
+    if role == BODY:
+
+        if not subs:
+
+            shape = base.Shape
+
+            if shape.isNull():
+                raise ValueError("The object has no geometry.")
+
+            if shape.Solids:
+                return LEGACY_TYPE[BODY], 3
+
+            if shape.Faces:
+                return LEGACY_TYPE[BODY], 2
+
+            raise ValueError("The object has no solid and no face.")
+
+        if kinds != {"Face"}:
+            raise ValueError(
+                "A body is made of faces (2D) or of a whole object (3D)."
+            )
+
+        return LEGACY_TYPE[BODY], 2
+
+    # boundary
+    if not subs:
+        raise ValueError(
+            "A boundary is made of edges (2D) or faces (3D): select them "
+            "in the 3D view."
+        )
+
+    if kinds == {"Edge"}:
+        return LEGACY_TYPE[BOUNDARY], 1
+
+    if kinds == {"Face"}:
+        return LEGACY_TYPE[BOUNDARY], 2
+
+    raise ValueError("Do not mix faces and edges in one boundary.")
+
+
+def one_signature(base, sub):
+    """Center and size (volume / area / length) of one element."""
+
+    shape = sub_shape(base, sub)
+
+    c = shape.CenterOfMass
+
+    if not sub:
+        size = shape.Volume if shape.Solids else shape.Area
+    elif sub.startswith("Face"):
+        size = shape.Area
+    else:
+        size = shape.Length
+
+    return {"sub": sub, "c": [c.x, c.y, c.z], "size": float(size)}
+
+
+def signature(base, subs):
+    return [one_signature(base, s) for s in (subs or [""])]
+
+
+def load_signature(obj):
+
+    if SIG_PROP not in obj.PropertiesList:
+        return []
+
+    try:
+        return json.loads(getattr(obj, SIG_PROP) or "[]")
+    except Exception:
+        return []
+
+
+def same_signature(new, old):
+    """True when an element has (nearly) its stored center and size."""
+
+    d = sum((a - b) ** 2 for a, b in zip(new["c"], old["c"])) ** 0.5
+
+    dsize = abs(new["size"] - old["size"]) / max(old["size"], 1e-12)
+
+    return d < 1e-6 and dsize < 1e-6
+
+
+def check_entity(obj):
+    """('OK' / 'CHANGED' / 'ERROR', message)."""
+
+    base, subs = entity_geometry(obj)
+
+    if base is None:
+        return "ERROR", "the object does not exist any more"
+
+    try:
+
+        for s in (subs or [""]):
+            sub_shape(base, s)
+
+    except Exception:
+
+        return "ERROR", "a face / edge does not exist any more"
+
+    old = {d["sub"]: d for d in load_signature(obj)}
+
+    if not old:
+        return "OK", ""
+
+    for s in (subs or [""]):
+
+        if s in old and not same_signature(one_signature(base, s), old[s]):
+            return "CHANGED", "%s moved or changed size" % (s or "object")
+
+    return "OK", ""
+
+
+def reattach_entity(obj):
+    """
+    Entities on faces / edges: for each element that is broken or changed,
+    take the element of the same kind that is closest to the stored one.
+    Returns a message ('' = nothing done).
+    """
+
+    base, subs = entity_geometry(obj)
+
+    if base is None or not subs:
+        return ""
+
+    old = {d["sub"]: d for d in load_signature(obj)}
+
+    if not old:
+        return ""
+
+    shape = base.Shape
+
+    new_subs = []
+    moved = []
+
+    for s in subs:
+
+        good = False
+
+        try:
+            good = same_signature(one_signature(base, s), old[s]) \
+                if s in old else True
+        except Exception:
+            good = False
+
+        if good:
+            new_subs.append(s)
+            continue
+
+        kind = elem_kind(s)[0]
+
+        elements = shape.Faces if kind == "Face" else shape.Edges
+
+        best = None
+
+        for i, el in enumerate(elements, start=1):
+
+            c = el.CenterOfMass
+
+            d = sum((a - b) ** 2 for a, b in zip(
+                [c.x, c.y, c.z], old[s]["c"])) ** 0.5
+
+            size = el.Area if kind == "Face" else el.Length
+
+            dsize = abs(size - old[s]["size"]) / max(old[s]["size"], 1e-12)
+
+            score = d * (1.0 + dsize)
+
+            if best is None or score < best[0]:
+                best = (score, "%s%d" % (kind, i))
+
+        if best is None:
+            new_subs.append(s)
+            continue
+
+        new_subs.append(best[1])
+
+        if best[1] != s:
+            moved.append("%s -> %s" % (s, best[1]))
+        else:
+            moved.append("%s (signature updated)" % s)
+
+    if not moved:
+        return ""
+
+    setattr(obj, GEOM_PROP, (base, new_subs))
+    setattr(obj, SIG_PROP, json.dumps(signature(base, new_subs)))
+
+    return "re-attached: " + ", ".join(moved)
+
+
+# ------------------------------------------------------------
+# SELECTION
+# ------------------------------------------------------------
+
+def read_selection(role):
+    """
+    Returns a list of (base object, [sub names]) according to the role:
+        Body     whole objects (3D) or faces of ONE object (2D)
+        Boundary edges or faces of ONE object
+    """
+
+    sel = Gui.Selection.getSelectionEx()
+
+    if not sel:
+        raise ValueError(
+            "Select %s first." % (
+                "an object in the tree (3D) or faces in the 3D view (2D)"
+                if role == BODY else "edges (2D) or faces (3D) in the 3D view"
+            )
+        )
+
+    items = []
+
+    for s in sel:
+
+        subs = []
+
+        for sub in s.SubElementNames:
+
+            sub = sub.split(".")[-1]
+
+            if sub and elem_kind(sub):
+                subs.append(sub)
+
+        items.append((s.Object, subs))
+
+    with_subs = [(o, s) for o, s in items if s]
+    whole = [(o, s) for o, s in items if not s]
+
+    if role == BODY:
+
+        if whole and with_subs:
+            raise ValueError(
+                "Select either objects (3D bodies) or faces (2D bodies), "
+                "not both."
+            )
+
+        if whole:
+            return [(o, []) for o, _ in whole]
+
+    elif not with_subs:
+
+        raise ValueError(
+            "Select edges (2D) or faces (3D) in the 3D view: an object "
+            "selected in the tree cannot be a boundary."
+        )
+
+    bases = {o.Name for o, _ in with_subs}
+
+    if len(bases) > 1:
+        raise ValueError("Select faces / edges of ONE object only.")
+
+    subs = sorted(
+        {s for _, ss in with_subs for s in ss},
+        key=lambda x: elem_kind(x)[1]
+    )
+
+    return [(with_subs[0][0], subs)]
+
+
+def create_entity(doc, name, role, base, subs, mesh_group=""):
+    """Create one entity object in the 'Elmer Entities' group."""
+
+    legacy, dim = classify(role, base, subs)
+
+    obj = doc.addObject("App::FeaturePython", "ElmerEntity")
+
+    obj.addProperty("App::PropertyString", TYPE_PROP, "Elmer",
+                    "Surface = body, Curve = boundary (compatibility)")
+    setattr(obj, TYPE_PROP, legacy)
+    obj.setEditorMode(TYPE_PROP, 1)
+
+    obj.addProperty("App::PropertyString", ROLE_PROP, "Elmer",
+                    "Body or Boundary")
+    setattr(obj, ROLE_PROP, role)
+    obj.setEditorMode(ROLE_PROP, 1)
+
+    obj.addProperty("App::PropertyInteger", DIM_PROP, "Elmer",
+                    "1 edge, 2 face, 3 solid")
+    setattr(obj, DIM_PROP, dim)
+    obj.setEditorMode(DIM_PROP, 1)
+
+    obj.addProperty("App::PropertyLinkSub", GEOM_PROP, "Elmer",
+                    "Geometry object and its faces / edges")
+    setattr(obj, GEOM_PROP, (base, subs))
+
+    obj.addProperty("App::PropertyString", GROUP_PROP, "Elmer",
+                    "Mesh group (empty = the object of the entity)")
+    setattr(obj, GROUP_PROP, mesh_group)
+
+    obj.addProperty("App::PropertyString", SIG_PROP, "Elmer",
+                    "Geometric signature (JSON)")
+
+    try:
+        setattr(obj, SIG_PROP, json.dumps(signature(base, subs)))
+    except Exception:
+        pass
+
+    obj.Label = name
+
+    get_group(doc).addObject(obj)
+
+    return obj
+
+
+def used_elements(doc):
+    """{(role, object name, sub): entity label} for the duplicates check."""
+
+    used = {}
+
+    for o in get_entities(doc):
+
+        base, subs = entity_geometry(o)
+
+        if base is None:
+            continue
+
+        for s in (subs or [""]):
+            used[(entity_role(o), base.Name, s)] = o.Label
+
+    return used
+
+
+# ------------------------------------------------------------
+# SELECTION OBSERVER (automatic mode)
+# ------------------------------------------------------------
+
+class SelectionWatcher:
+
+    def __init__(self, callback):
+        self.callback = callback
+
+    def addSelection(self, doc, obj, sub, pnt):
+        self.callback()
+
+
+# ------------------------------------------------------------
+# DIALOG
+# ------------------------------------------------------------
+
+class ElmerEntityManager(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Entities")
+        self.setMinimumSize(780, 720)
+
+        self.auto_active = False
+        self.busy = False
+        self.pending = False
+        self.watcher = None
+        self.auto_created = []
+        self.last_highlight = set()
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Entities  (2D and 3D)")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        tabs = QtWidgets.QTabWidget()
+
+        tabs.addTab(self.build_manual(BODY), "Bodies")
+        tabs.addTab(self.build_manual(BOUNDARY), "Boundaries")
+        tabs.addTab(self.build_auto_tab(), "Automatic naming")
+
+        layout.addWidget(tabs)
+
+        # table of the entities
+
+        box = QtWidgets.QGroupBox("Entities")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        frow = QtWidgets.QHBoxLayout()
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter (name, role, group ...)")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        frow.addWidget(QtWidgets.QLabel("Filter:"))
+        frow.addWidget(self.filter, 1)
+
+        blay.addLayout(frow)
+
+        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Name", "Role", "Dim", "Geometry", "Mesh group", "Status"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows
+        )
+        self.table.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection
+        )
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers
+        )
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMinimumHeight(200)
+        self.table.itemSelectionChanged.connect(self.on_selection_changed)
+
+        blay.addWidget(self.table)
+
+        row1 = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("Update with selection", self.update_entity),
+            ("Rename", self.rename_entity),
+            ("Set mesh group...", self.set_group),
+            ("Remove", self.remove_entity),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+
+        blay.addLayout(row1)
+
+        row2 = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("Check geometry", self.check_all),
+            ("Re-attach changed", self.reattach_all),
+            ("Show selected in 3D", self.show_selected),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row2.addWidget(b)
+
+        blay.addLayout(row2)
+
+        layout.addWidget(box, 1)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.clicked.connect(self.close)
+        layout.addWidget(close_button)
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.update_selection_labels)
+        self.timer.start(300)
+
+        self.refresh_table()
+
+    # --------------------------------------------------------
+    # manual tabs
+    # --------------------------------------------------------
+
+    def build_manual(self, role):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        if role == BODY:
+            hint = (
+                "2D: select the FACES of the body in the 3D view (Ctrl for "
+                "several).\n3D: select the OBJECT (the solid) in the "
+                "tree; several objects = several bodies."
+            )
+        else:
+            hint = (
+                "2D: select the EDGES of the boundary in the 3D view.\n"
+                "3D: select the FACES of the boundary (Ctrl for several)."
+            )
+
+        info = QtWidgets.QLabel(hint)
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        name = QtWidgets.QLineEdit()
+        name.setPlaceholderText(
+            "Name (e.g. stator_core, bar1, Inlet)"
+            + ("; empty = the object names" if role == BODY else "")
+        )
+        lay.addWidget(name)
+
+        group = QtWidgets.QLineEdit()
+        group.setPlaceholderText(
+            "Mesh group (optional, e.g. Stator, Rotor)"
+            if role == BODY else
+            "Mesh group (optional: empty = group of the body)"
+        )
+        lay.addWidget(group)
+
+        label = QtWidgets.QLabel("")
+        lay.addWidget(label)
+
+        add_button = QtWidgets.QPushButton(
+            "Add %s from selection" % role.lower()
+        )
+        add_button.setMinimumHeight(32)
+        add_button.clicked.connect(lambda _=False, r=role: self.add_entity(r))
+        lay.addWidget(add_button)
+
+        if role == BODY:
+            self.body_name, self.body_group, self.body_label = (
+                name, group, label)
+        else:
+            self.bnd_name, self.bnd_group, self.bnd_label = (
+                name, group, label)
+
+        return page
+
+    # --------------------------------------------------------
+    # automatic tab
+    # --------------------------------------------------------
+
+    def build_auto_tab(self):
+
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        form = QtWidgets.QFormLayout()
+
+        self.auto_role = QtWidgets.QComboBox()
+        self.auto_role.addItem("Bodies  (2D faces / 3D objects)", BODY)
+        self.auto_role.addItem("Boundaries  (2D edges / 3D faces)", BOUNDARY)
+
+        self.auto_root = QtWidgets.QLineEdit()
+        self.auto_root.setPlaceholderText("Root name (e.g. bar)")
+
+        self.auto_counter = QtWidgets.QSpinBox()
+        self.auto_counter.setRange(0, 100000)
+        self.auto_counter.setValue(1)
+
+        self.auto_group = QtWidgets.QLineEdit()
+        self.auto_group.setPlaceholderText("Mesh group (optional)")
+
+        form.addRow("Create:", self.auto_role)
+        form.addRow("Root name:", self.auto_root)
+        form.addRow("Next number:", self.auto_counter)
+        form.addRow("Mesh group:", self.auto_group)
+
+        layout.addLayout(form)
+
+        buttons = QtWidgets.QHBoxLayout()
+
+        self.auto_button = QtWidgets.QPushButton(
+            "Start automatic selection"
+        )
+        self.auto_button.setMinimumHeight(32)
+        self.auto_button.clicked.connect(self.toggle_auto)
+
+        undo_button = QtWidgets.QPushButton("Undo last")
+        undo_button.clicked.connect(self.undo_last_auto)
+
+        buttons.addWidget(self.auto_button)
+        buttons.addWidget(undo_button)
+
+        layout.addLayout(buttons)
+
+        self.auto_status = QtWidgets.QLabel(
+            "Type a root name, press Start, then click the faces / edges "
+            "in the 3D view (or the objects in the tree for 3D bodies), "
+            "one after the other. Each click creates root1, root2, ..."
+        )
+        self.auto_status.setWordWrap(True)
+
+        layout.addWidget(self.auto_status)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+        self.stop_auto()
+        self.timer.stop()
+        super().closeEvent(event)
+
+    # --------------------------------------------------------
+
+    def update_selection_labels(self):
+
+        for role, label in ((BODY, self.body_label),
+                            (BOUNDARY, self.bnd_label)):
+
+            try:
+
+                selection = read_selection(role)
+
+                parts = []
+
+                for base, subs in selection:
+                    parts.append(
+                        "%s%s" % (
+                            base.Label,
+                            (" [%s]" % ", ".join(subs)) if subs else ""
+                        )
+                    )
+
+                legacy, dim = classify(role, *selection[0])
+
+                label.setText(
+                    "Selection (%s): %s" % (DIM_TEXT[dim], "; ".join(parts))
+                )
+
+            except Exception as e:
+
+                label.setText("Selection: " + str(e))
+
+    # ========================================================
+    # TABLE
+    # ========================================================
+
+    def refresh_table(self):
+
+        try:
+            doc = get_doc()
+        except Exception:
+            return
+
+        ents = get_entities(doc)
+
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(ents))
+
+        red = QtGui.QBrush(QtGui.QColor(192, 48, 48))
+
+        for r, o in enumerate(ents):
+
+            base, subs = entity_geometry(o)
+
+            ensure_props(o)
+
+            geometry = (
+                "%s: %s" % (base.Label, ", ".join(subs)) if subs and base
+                else ("%s (whole object)" % base.Label if base else "-")
+            )
+
+            if len(geometry) > 60:
+                geometry = geometry[:57] + "..."
+
+            status, message = check_entity(o)
+
+            texts = [
+                o.Label, entity_role(o),
+                DIM_TEXT.get(getattr(o, DIM_PROP), "?"), geometry,
+                entity_group_name(o),
+                status + ((": " + message) if message else "")
+            ]
+
+            for c, text in enumerate(texts):
+
+                item = QtWidgets.QTableWidgetItem(text)
+                item.setData(QtCore.Qt.UserRole, o.Name)
+
+                if c == 5 and status != "OK":
+                    item.setForeground(red)
+
+                self.table.setItem(r, c, item)
+
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+
+        self.apply_filter()
+
+    # --------------------------------------------------------
+
+    def apply_filter(self):
+
+        text = self.filter.text().strip().lower()
+
+        for r in range(self.table.rowCount()):
+
+            row = " ".join(
+                self.table.item(r, c).text().lower()
+                for c in range(self.table.columnCount())
+            )
+
+            self.table.setRowHidden(r, bool(text) and text not in row)
+
+    # --------------------------------------------------------
+
+    def selected_entities(self):
+
+        doc = get_doc()
+
+        names = []
+
+        for idx in self.table.selectionModel().selectedRows():
+
+            name = self.table.item(idx.row(), 0).data(QtCore.Qt.UserRole)
+
+            if name not in names:
+                names.append(name)
+
+        return [doc.getObject(n) for n in names if doc.getObject(n)]
+
+    # --------------------------------------------------------
+
+    def show_in_3d(self, entities):
+        """Highlight entities (faces / edges or whole objects)."""
+
+        self.busy = True
+
+        try:
+
+            Gui.Selection.clearSelection()
+
+            for o in entities:
+
+                base, subs = entity_geometry(o)
+
+                if base is None:
+                    continue
+
+                if subs:
+                    for s in subs:
+                        Gui.Selection.addSelection(
+                            base.Document.Name, base.Name, s
+                        )
+                else:
+                    Gui.Selection.addSelection(
+                        base.Document.Name, base.Name
+                    )
+
+        except Exception:
+            pass
+
+        self.busy = False
+
+    # --------------------------------------------------------
+
+    def on_selection_changed(self):
+
+        if self.auto_active:
+            return
+
+        try:
+            ents = self.selected_entities()
+        except Exception:
+            return
+
+        if len(ents) == 1:
+            self.show_in_3d(ents)
+
+    # --------------------------------------------------------
+
+    def show_selected(self):
+
+        try:
+            self.show_in_3d(self.selected_entities())
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+
+    def error(self, message):
+        QtWidgets.QMessageBox.warning(self, "Elmer Entities", message)
+
+    # ========================================================
+    # MANUAL
+    # ========================================================
+
+    def add_entity(self, role):
+
+        try:
+
+            doc = get_doc()
+
+            if role == BODY:
+                raw = self.body_name.text()
+                group = sanitize(self.body_group.text())
+            else:
+                raw = self.bnd_name.text()
+                group = sanitize(self.bnd_group.text())
+
+            name = sanitize(raw)
+
+            selection = read_selection(role)
+
+            existing = {o.Label for o in get_entities(doc)}
+
+            taken = used_elements(doc)
+
+            created = []
+
+            for k, (base, subs) in enumerate(selection, start=1):
+
+                classify(role, base, subs)         # raises on a bad choice
+
+                for s in (subs or [""]):
+
+                    key = (role, base.Name, s)
+
+                    if key in taken:
+                        raise ValueError(
+                            "%s%s is already used by '%s'."
+                            % (base.Label, ("." + s) if s else "",
+                               taken[key])
+                        )
+
+                if len(selection) == 1:
+                    label = name or sanitize(base.Label)
+                elif name:
+                    label = "%s%d" % (name, k)
+                else:
+                    label = sanitize(base.Label)
+
+                if not label:
+                    raise ValueError("Please type a name.")
+
+                if label in existing:
+                    raise ValueError(
+                        "An entity named '%s' already exists." % label
+                    )
+
+                existing.add(label)
+
+                created.append((label, base, subs))
+
+            for label, base, subs in created:
+                create_entity(doc, label, role, base, subs, group)
+
+            if role == BODY:
+                self.body_name.clear()
+            else:
+                self.bnd_name.clear()
+
+            self.refresh_table()
+
+            self.status.setText(
+                "%d %s(s) created: %s" % (
+                    len(created), role.lower(),
+                    ", ".join(c[0] for c in created)
+                )
+            )
+
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+
+    def update_entity(self):
+
+        try:
+
+            ents = self.selected_entities()
+
+            if len(ents) != 1:
+                raise ValueError("Select ONE entity in the table.")
+
+            obj = ents[0]
+
+            role = entity_role(obj)
+
+            # the selection is read after the table click: use the 3D view
+            selection = read_selection(role)
+
+            if len(selection) != 1:
+                raise ValueError("Select one object only to update.")
+
+            base, subs = selection[0]
+
+            legacy, dim = classify(role, base, subs)
+
+            ensure_props(obj)
+
+            setattr(obj, GEOM_PROP, (base, subs))
+            setattr(obj, DIM_PROP, dim)
+            setattr(obj, SIG_PROP, json.dumps(signature(base, subs)))
+
+            self.refresh_table()
+
+            self.status.setText("Updated: " + obj.Label)
+
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+
+    def rename_entity(self):
+
+        try:
+
+            ents = self.selected_entities()
+
+            if len(ents) != 1:
+                raise ValueError("Select ONE entity in the table.")
+
+            obj = ents[0]
+
+            new, ok = QtWidgets.QInputDialog.getText(
+                self, "Rename entity", "New name:", text=obj.Label
+            )
+
+            if not ok:
+                return
+
+            new = sanitize(new)
+
+            if not new:
+                raise ValueError("Invalid name.")
+
+            for o in get_entities(get_doc()):
+                if o.Name != obj.Name and o.Label == new:
+                    raise ValueError(
+                        "An entity named '%s' already exists." % new
+                    )
+
+            obj.Label = new
+
+            self.refresh_table()
+
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+
+    def set_group(self):
+
+        try:
+
+            ents = self.selected_entities()
+
+            if not ents:
+                raise ValueError("Select entities in the table.")
+
+            current = entity_group_name(ents[0])
+
+            new, ok = QtWidgets.QInputDialog.getText(
+                self, "Mesh group",
+                "Mesh group of the %d selected entit%s\n"
+                "(empty = the object of the entity):"
+                % (len(ents), "y" if len(ents) == 1 else "ies"),
+                text=current
+            )
+
+            if not ok:
+                return
+
+            new = sanitize(new)
+
+            for o in ents:
+                ensure_props(o)
+                setattr(o, GROUP_PROP, new)
+
+            self.refresh_table()
+
+            self.status.setText(
+                "Mesh group '%s' set on %d entities." % (new, len(ents))
+            )
+
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+
+    def remove_entity(self):
+
+        try:
+
+            ents = self.selected_entities()
+
+            if not ents:
+                raise ValueError("Select entities in the table.")
+
+            answer = QtWidgets.QMessageBox.question(
+                self, "Remove",
+                "Remove %d entit%s?" % (
+                    len(ents), "y" if len(ents) == 1 else "ies")
+            )
+
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+
+            doc = get_doc()
+
+            for o in ents:
+
+                if o.Name in self.auto_created:
+                    self.auto_created.remove(o.Name)
+
+                doc.removeObject(o.Name)
+
+            self.refresh_table()
+
+        except Exception as e:
+            self.error(str(e))
+
+    # --------------------------------------------------------
+    # geometry check
+    # --------------------------------------------------------
+
+    def check_all(self):
+
+        ents = get_entities(get_doc())
+
+        bad = []
+
+        for o in ents:
+
+            status, message = check_entity(o)
+
+            if status != "OK":
+                bad.append("%s: %s (%s)" % (o.Label, status, message))
+
+        self.refresh_table()
+
+        if bad:
+            self.status.setText(
+                "%d of %d entities changed or broken: %s"
+                % (len(bad), len(ents), " | ".join(bad[:6]))
+                + (" ..." if len(bad) > 6 else "")
+                + "   ('Re-attach changed' tries to fix them)"
+            )
+        else:
+            self.status.setText("All %d entities are fine." % len(ents))
+
+    # --------------------------------------------------------
+
+    def reattach_all(self):
+
+        messages = []
+
+        for o in get_entities(get_doc()):
+
+            status, message = check_entity(o)
+
+            if status == "OK":
+                continue
+
+            ensure_props(o)
+
+            try:
+                result = reattach_entity(o)
+            except Exception as e:
+                result = "failed: %s" % e
+
+            if result:
+                messages.append("%s: %s" % (o.Label, result))
+
+        self.refresh_table()
+
+        self.status.setText(
+            ("Re-attach: " + " | ".join(messages)) if messages
+            else "Nothing to re-attach."
+        )
+
+    # ========================================================
+    # AUTOMATIC
+    # ========================================================
+
+    def toggle_auto(self):
+
+        if self.auto_active:
+            self.stop_auto()
+        else:
+            self.start_auto()
+
+    # --------------------------------------------------------
+
+    def start_auto(self):
+
+        try:
+            get_doc()
+        except Exception as e:
+            self.error(str(e))
+            return
+
+        if not sanitize(self.auto_root.text()):
+            self.error("Please type a root name first (e.g. bar).")
+            return
+
+        self.watcher = SelectionWatcher(self.on_selection_event)
+        Gui.Selection.addObserver(self.watcher)
+
+        Gui.Selection.clearSelection()
+
+        self.last_highlight = set()
+        self.auto_active = True
+
+        self.auto_button.setText("Stop automatic selection")
+
+        self.auto_status.setText(
+            "AUTOMATIC MODE ACTIVE - click the %s one after the other. "
+            "Next entity: %s%d" % (
+                "faces / objects"
+                if self.auto_role.currentData() == BODY
+                else "edges / faces",
+                sanitize(self.auto_root.text()), self.auto_counter.value()
+            )
+        )
+
+    # --------------------------------------------------------
+
+    def stop_auto(self):
+
+        if self.watcher is not None:
+
+            try:
+                Gui.Selection.removeObserver(self.watcher)
+            except Exception:
+                pass
+
+            self.watcher = None
+
+        if self.auto_active:
+
+            self.auto_active = False
+
+            self.auto_button.setText("Start automatic selection")
+
+            self.auto_status.setText(
+                "Automatic selection stopped. Next number: %d"
+                % self.auto_counter.value()
+            )
+
+    # --------------------------------------------------------
+
+    def on_selection_event(self):
+
+        if not self.auto_active or self.busy or self.pending:
+            return
+
+        self.pending = True
+
+        QtCore.QTimer.singleShot(0, self.process_auto_selection)
+
+    # --------------------------------------------------------
+
+    def set_3d_selection(self, base, subs):
+
+        self.busy = True
+
+        try:
+
+            Gui.Selection.clearSelection()
+
+            if base is not None:
+
+                if subs:
+                    for s in subs:
+                        Gui.Selection.addSelection(
+                            base.Document.Name, base.Name, s
+                        )
+                else:
+                    Gui.Selection.addSelection(
+                        base.Document.Name, base.Name
+                    )
+
+        except Exception:
+            pass
+
+        self.busy = False
+
+    # --------------------------------------------------------
+
+    def process_auto_selection(self):
+
+        self.pending = False
+
+        if not self.auto_active or self.busy:
+            return
+
+        role = self.auto_role.currentData()
+
+        try:
+
+            doc = get_doc()
+
+            selection = read_selection(role)
+
+        except Exception:
+            return              # e.g. nothing useful selected
+
+        if len(selection) != 1:
+
+            self.auto_status.setText(
+                "Click ONE %s at a time." % (
+                    "object" if role == BODY else "face / edge")
+            )
+
+            return
+
+        base, subs = selection[0]
+
+        # with Ctrl the previous highlight is still selected: new ones only
+        if len(subs) > 1:
+
+            fresh = [
+                s for s in subs
+                if (base.Name, s) not in self.last_highlight
+            ]
+
+            if fresh:
+                subs = fresh
+
+        try:
+            classify(role, base, subs)
+        except Exception as e:
+
+            self.auto_status.setText("Ignored: %s" % e)
+            self.set_3d_selection(None, [])
+            return
+
+        taken = used_elements(doc)
+
+        for s in (subs or [""]):
+
+            key = (role, base.Name, s)
+
+            if key in taken:
+
+                self.auto_status.setText(
+                    "%s%s is already used by '%s' - skipped." % (
+                        base.Label, ("." + s) if s else "", taken[key])
+                )
+
+                self.set_3d_selection(None, [])
+                self.last_highlight = set()
+                return
+
+        root = sanitize(self.auto_root.text())
+
+        if not root:
+
+            self.auto_status.setText("Please type a root name.")
+            return
+
+        existing = {o.Label for o in get_entities(doc)}
+
+        n = self.auto_counter.value()
+
+        while root + str(n) in existing:
+            n += 1
+
+        name = root + str(n)
+
+        obj = create_entity(
+            doc, name, role, base, subs, sanitize(self.auto_group.text())
+        )
+
+        self.auto_created.append(obj.Name)
+        self.auto_counter.setValue(n + 1)
+
+        self.auto_status.setText(
+            "AUTOMATIC MODE ACTIVE - created '%s' (%s). Next: %s%d" % (
+                name, ", ".join(subs) if subs else base.Label, root, n + 1
+            )
+        )
+
+        self.refresh_table()
+        self.table.scrollToBottom()
+
+        # keep the new face / edge / object highlighted as feedback
+        self.set_3d_selection(base, subs)
+
+        self.last_highlight = set((base.Name, s) for s in subs)
+
+    # --------------------------------------------------------
+
+    def undo_last_auto(self):
+
+        try:
+
+            doc = get_doc()
+
+            while self.auto_created:
+
+                name = self.auto_created.pop()
+
+                obj = doc.getObject(name)
+
+                if obj is None:
+                    continue
+
+                label = obj.Label
+
+                m = re.search(r"(\d+)$", label)
+
+                doc.removeObject(name)
+
+                if m:
+                    self.auto_counter.setValue(int(m.group(1)))
+
+                self.refresh_table()
+
+                self.busy = True
+                Gui.Selection.clearSelection()
+                self.busy = False
+
+                self.last_highlight = set()
+
+                self.auto_status.setText(
+                    "Removed '%s'. Next number: %d"
+                    % (label, self.auto_counter.value())
+                )
+
+                return
+
+            self.auto_status.setText("Nothing to undo.")
+
+        except Exception as e:
+            self.error(str(e))
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+try:
+    Gui._elmer_entity_dialog.close()
+except Exception:
+    pass
+
+Gui._elmer_entity_dialog = ElmerEntityManager(Gui.getMainWindow())
+Gui._elmer_entity_dialog.show()

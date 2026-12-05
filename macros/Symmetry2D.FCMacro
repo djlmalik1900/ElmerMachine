@@ -1,0 +1,290 @@
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import math
+
+try:
+    from PySide import QtWidgets
+except ImportError:
+    from PySide6 import QtWidgets
+
+
+# ==========================================
+# 1. GET SELECTED GEOMETRY
+# ==========================================
+
+doc = App.ActiveDocument
+
+if doc is None:
+    raise Exception("No active FreeCAD document!")
+
+selection = Gui.Selection.getSelection()
+
+if not selection:
+    QtWidgets.QMessageBox.warning(
+        None,
+        "Extract One Pole",
+        "Select your Boolean Fragments object first."
+    )
+    raise Exception("Nothing selected.")
+
+source_shapes = []
+
+for obj in selection:
+    if not hasattr(obj, "Shape"):
+        continue
+
+    if obj.Shape.isNull():
+        continue
+
+    source_shapes.append(obj.Shape)
+
+if not source_shapes:
+    raise Exception("No valid geometry found in selection.")
+
+
+# ==========================================
+# 2. GET GEOMETRY CENTER
+# ==========================================
+
+bbox = source_shapes[0].BoundBox
+
+for shape in source_shapes[1:]:
+    bbox.add(shape.BoundBox)
+
+cx = (bbox.XMin + bbox.XMax) / 2.0
+cy = (bbox.YMin + bbox.YMax) / 2.0
+cz = (bbox.ZMin + bbox.ZMax) / 2.0
+
+
+# ==========================================
+# 3. NUMBER OF POLES
+# ==========================================
+
+poles, ok = QtWidgets.QInputDialog.getInt(
+    None,
+    "Extract One Pole",
+    "Number of motor poles:",
+    4,
+    2,
+    100,
+    2
+)
+
+if not ok:
+    raise Exception("Cancelled.")
+
+pole_angle = 360.0 / poles
+
+
+# ==========================================
+# 4. STARTING ANGLE
+# ==========================================
+
+start_angle, ok = QtWidgets.QInputDialog.getDouble(
+    None,
+    "Extract One Pole",
+    "Starting angle (degrees):",
+    0.0,
+    -360.0,
+    360.0,
+    3
+)
+
+if not ok:
+    raise Exception("Cancelled.")
+
+end_angle = start_angle + pole_angle
+
+
+# ==========================================
+# 5. CENTER COORDINATES
+# ==========================================
+
+cx, ok = QtWidgets.QInputDialog.getDouble(
+    None,
+    "Extract One Pole",
+    "Center X:",
+    cx,
+    -1e9,
+    1e9,
+    6
+)
+
+if not ok:
+    raise Exception("Cancelled.")
+
+cy, ok = QtWidgets.QInputDialog.getDouble(
+    None,
+    "Extract One Pole",
+    "Center Y:",
+    cy,
+    -1e9,
+    1e9,
+    6
+)
+
+if not ok:
+    raise Exception("Cancelled.")
+
+
+# ==========================================
+# 6. CALCULATE CUTTING RADIUS
+# ==========================================
+
+corners = [
+    (bbox.XMin, bbox.YMin),
+    (bbox.XMin, bbox.YMax),
+    (bbox.XMax, bbox.YMin),
+    (bbox.XMax, bbox.YMax)
+]
+
+radius = max(
+    math.sqrt((x - cx)**2 + (y - cy)**2)
+    for x, y in corners
+)
+
+radius = radius * 1.1 + 1.0
+
+
+# ==========================================
+# 7. CREATE SECTOR FACE
+# ==========================================
+
+def point_at(angle):
+    a = math.radians(angle)
+
+    return App.Vector(
+        cx + radius * math.cos(a),
+        cy + radius * math.sin(a),
+        cz
+    )
+
+
+center = App.Vector(cx, cy, cz)
+
+p1 = point_at(start_angle)
+p2 = point_at(end_angle)
+
+pm = point_at(start_angle + pole_angle / 2.0)
+
+arc = Part.Arc(p1, pm, p2).toShape()
+
+line1 = Part.makeLine(center, p1)
+line2 = Part.makeLine(p2, center)
+
+wire = Part.Wire([
+    line1,
+    arc,
+    line2
+])
+
+sector = Part.Face(wire)
+
+
+# ==========================================
+# 8. COMBINE ORIGINAL SHAPES
+# ==========================================
+
+print("")
+print("Preparing original geometry...")
+
+if len(source_shapes) == 1:
+    source_shape = source_shapes[0]
+else:
+    source_shape = Part.makeCompound(source_shapes)
+
+
+# ==========================================
+# 9. INTERSECT COMPLETE GEOMETRY
+# ==========================================
+
+print("Extracting pole using one Boolean operation...")
+
+try:
+    clipped = source_shape.common(sector)
+
+except Exception as e:
+    raise Exception(
+        "Boolean intersection failed: {}".format(e)
+    )
+
+if clipped.isNull():
+    raise Exception("Intersection returned a null shape.")
+
+if not clipped.Faces:
+    raise Exception("No faces found in extracted geometry.")
+
+
+# ==========================================
+# 10. VALIDATE RESULT
+# ==========================================
+
+print("Checking extracted geometry...")
+
+try:
+    clipped.check(True)
+except Exception as e:
+    print("Geometry check warning:", e)
+
+print("Extracted faces:", len(clipped.Faces))
+print("Extracted edges:", len(clipped.Edges))
+print("Extracted vertices:", len(clipped.Vertexes))
+
+
+# ==========================================
+# 11. CREATE RESULT OBJECT
+# ==========================================
+
+result = doc.addObject(
+    "Part::Feature",
+    "SinglePole"
+)
+
+result.Label = "Single Pole - {} poles".format(poles)
+
+result.Shape = clipped
+
+doc.recompute()
+
+
+# ==========================================
+# 12. HIDE ORIGINAL GEOMETRY
+# ==========================================
+
+for obj in selection:
+    obj.Visibility = False
+
+result.Visibility = True
+
+Gui.Selection.clearSelection()
+
+Gui.activeDocument().activeView().fitAll()
+
+
+# ==========================================
+# 13. REPORT
+# ==========================================
+
+print("")
+print("====================================")
+print("       ONE POLE EXTRACTION")
+print("====================================")
+
+print("Number of poles:", poles)
+print("Pole pitch:", pole_angle)
+print("Starting angle:", start_angle)
+print("Ending angle:", end_angle)
+
+print("Center:", cx, cy)
+
+print("Original shapes:", len(source_shapes))
+print("Original faces:", len(source_shape.Faces))
+
+print("Extracted faces:", len(clipped.Faces))
+print("Extracted edges:", len(clipped.Edges))
+print("Extracted vertices:", len(clipped.Vertexes))
+
+print("Shape valid:", clipped.isValid())
+
+print("====================================")

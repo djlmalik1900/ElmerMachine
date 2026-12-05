@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <path id="shape4" d="M364.544 281.6 659.456 281.6C705.264706 281.6 742.4 318.735294 742.4 364.544L742.4 659.456C742.4 705.264706 705.264706 742.4 659.456 742.4L364.544 742.4C318.735294 742.4 281.6 705.264706 281.6 659.456L281.6 364.544C281.6 318.735294 318.735294 281.6 364.544 281.6Z" transform="matrix(2.120843 0 0 2.120843 -581.281145 -581.281145)" fill="#fff" stroke="none"/>
+  <path id="shape1" d="M281.6 281.6 742.4 281.6 742.4 742.4 281.6 742.4Z" transform="matrix(1.361798 0 0 1.408869 -322.822638 -124.271939)" fill="#53acf3" stroke="#000" stroke-width="22"/>
+  <path id="shape2" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(1.882845 0 0 0.414691 -469.549548 -35.401008)" fill="#6cf1ff" stroke="#000" stroke-width="22"/>
+  <path id="shape2-1" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(0 1.830954 0.551447 0 527.837667 -437.627253)" fill="#ffeb3b" stroke="#000" stroke-width="22"/>
+  <polyline id="polyline1" points="60.659604,499.821195 683.125142,499.821195 928.27458,272.46559" transform="matrix(1.012014 0 0 1 7.271258 235.355605)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+  <polyline id="polyline1-1" points="60.659604,499.821195 683.125142,499.821195 928.27458,272.46559" transform="matrix(1.012014 0 0 1 7.271258 8)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+  <path id="polyline2" d="M258.134328 921.672997 261.179104 280.46559 494.467092 77.303025" transform="matrix(1 0 0 0.995176 215.399345 1.039252)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+  <path id="polyline2-1" d="M258.134328 921.672997 261.179104 280.46559 494.467092 77.303025" transform="matrix(1 0 0 0.995176 -20.933419 10.742544)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+  <path id="polyline3" d="M169.846482 176.920784 810.178531 176.920784 810.178531 816.202559" transform="translate(17.666191 0)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round"/>
+</svg>

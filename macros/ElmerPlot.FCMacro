@@ -1,0 +1,1737 @@
+# -*- coding: utf-8 -*-
+"""
+ElmerCircuitAnalyzer.FCMacro   (v2.2 - live reload + power interval + fixed compare)
+------------------------------------------------------------------------------------
+Changes vs v2.1:
+  * Compare tab: cmp_b now populated at construction when a second dataset
+    was supplied; cmp_a/cmp_b rebuilt on reload; _do_compare guards against
+    empty selections.
+Changes vs v2:
+  * "Reload data" button: re-reads the same .dat/.names from disk and
+    refreshes every tab without closing the dialog.
+  * Power/Machine tab has its own interval selector.
+"""
+
+import os
+import re
+import io
+import csv
+import math
+import datetime
+import numpy as np
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide import QtCore, QtGui, QtWidgets
+try:        # matplotlib >= 3.5: works with Qt 5 and Qt 6
+    from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+except ImportError:
+    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+    from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+from matplotlib.figure import Figure
+
+try:
+    from scipy import signal as sp_signal
+    HAVE_SCIPY = True
+except Exception:
+    HAVE_SCIPY = False
+
+
+# ============================================================================
+#  MODULE 1 - LOADER
+# ============================================================================
+def _parse_names_file(names_file):
+    names, units = [], []
+    with open(names_file, "r") as f:
+        lines = f.readlines()
+    numbered = []
+    for ln in lines:
+        m = re.match(r"\s*(\d+):\s*(?:res:\s*)?(.+)", ln)
+        if m:
+            numbered.append((int(m.group(1)), m.group(2).strip()))
+    if numbered:
+        numbered.sort(key=lambda t: t[0])
+        for _, label in numbered:
+            m_u = re.match(r"(.+)\(([^)]+)\)\s*$", label)
+            if m_u:
+                names.append(m_u.group(1).strip()); units.append(m_u.group(2).strip())
+            else:
+                names.append(label); units.append("")
+    else:
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            m_u = re.match(r"(.+)\(([^)]+)\)\s*$", s)
+            if m_u:
+                names.append(m_u.group(1).strip()); units.append(m_u.group(2).strip())
+            else:
+                names.append(s); units.append("")
+    return names, units
+
+
+def _read_numeric_rows(dat_file):
+    rows_raw = []
+    with open(dat_file, "r") as f:
+        for ln in f:
+            s = ln.strip()
+            if not s or s.startswith(("#", "!", "%")):
+                continue
+            toks = s.replace(",", " ").replace(";", " ").split()
+            if not toks:
+                continue
+            try:
+                vals = [float(t) for t in toks]
+            except ValueError:
+                continue
+            rows_raw.append(vals)
+    return rows_raw
+
+
+def _detect_block_format(rows_raw, n_named):
+    if len(rows_raw) < 4:
+        return False
+    widths = [len(r) for r in rows_raw]
+    if n_named and all(w in (1, n_named) for w in widths):
+        for i, w in enumerate(widths):
+            if w != (1 if i % 2 == 0 else n_named):
+                return False
+        return True
+    return False
+
+
+def load_elmer_circuit(dat_file):
+    names_file = dat_file + ".names"
+    if not os.path.exists(names_file):
+        raise IOError("Names file not found: " + names_file)
+    names, units = _parse_names_file(names_file)
+    n_named = len(names)
+    if n_named == 0:
+        raise IOError("No names found.")
+    rows_raw = _read_numeric_rows(dat_file)
+    if not rows_raw:
+        raise IOError("No numeric rows found.")
+    if _detect_block_format(rows_raw, n_named):
+        data = np.asarray([r for r in rows_raw if len(r) == n_named], dtype=float)
+    else:
+        counts = np.array([len(r) for r in rows_raw])
+        vals, freq = np.unique(counts, return_counts=True)
+        width = int(vals[np.argmax(freq)])
+        if width < n_named and np.any(counts >= n_named):
+            width = int(np.max(counts[counts >= n_named]))
+        rows = [r[:width] for r in rows_raw if len(r) >= width]
+        if not rows:
+            raise IOError("No consistent rows found.")
+        data = np.asarray(rows, dtype=float)
+    if data.shape[1] > n_named:
+        data = data[:, data.shape[1] - n_named:]
+    elif data.shape[1] < n_named:
+        names = names[:data.shape[1]]
+        units = units[:data.shape[1]]
+    time = None
+    for i, n in enumerate(names):
+        if n.lower() == "time":
+            time = data[:, i]; break
+    return {"data": data, "names": names, "units": units, "time": time,
+            "path": dat_file,
+            "label": os.path.basename(os.path.dirname(dat_file)) or "run"}
+
+
+# ============================================================================
+#  MODULE 2 - SIGNAL GROUPING
+# ============================================================================
+GROUP_PATTERNS = [
+    ("Time",            [r"^time$"]),
+    ("Speed / Angle",   [r"^speed", r"^angle", r"rpm"]),
+    ("Torques",         [r"torque"]),
+    ("Losses / Power",  [r"loss", r"power", r"p_dc"]),
+    ("Energy",          [r"energy"]),
+    ("Inertia",         [r"inertial", r"moment"]),
+    ("Currents",        [r"^i_", r"i_component", r"current"]),
+    ("Voltages",        [r"^v_", r"v_component", r"voltage", r"^u_"]),
+    ("Resistance",      [r"^r_", r"^r_component", r"resistance"]),
+    ("Other",           []),
+]
+
+
+def classify(name):
+    low = name.lower()
+    for group, pats in GROUP_PATTERNS:
+        for p in pats:
+            if re.search(p, low):
+                return group
+    return "Other"
+
+
+def group_signals(names):
+    groups = {}
+    for i, n in enumerate(names):
+        groups.setdefault(classify(n), []).append((i, n))
+    ordered = {}
+    for g, _ in GROUP_PATTERNS:
+        if g in groups:
+            ordered[g] = groups[g]
+    return ordered
+
+
+# ============================================================================
+#  MODULE 3 - MATH
+# ============================================================================
+def derivative(x, y):
+    return np.gradient(y, x)
+
+
+def integral(x, y):
+    out = np.zeros_like(y, dtype=float)
+    if len(y) > 1:
+        out[1:] = np.cumsum(0.5 * (y[1:] + y[:-1]) * np.diff(x))
+    return out
+
+
+def moving_average(y, n):
+    n = max(1, int(n))
+    if n == 1:
+        return y.copy()
+    k = np.ones(n) / n
+    return np.convolve(y, k, mode="same")
+
+
+def moving_rms(y, n):
+    n = max(1, int(n))
+    p = np.convolve(y * y, np.ones(n) / n, mode="same")
+    return np.sqrt(np.maximum(p, 0))
+
+
+def _filter_design(fs, kind, fcut, order, family, rp=1.0, rs=40.0):
+    if family == "moving_average":
+        return ("ma", int(max(1, fcut)))
+    nyq = 0.5 * fs
+    if kind == "band":
+        Wn = [c / nyq for c in fcut]
+    else:
+        Wn = fcut / nyq
+    if HAVE_SCIPY:
+        if family == "butterworth":
+            b, a = sp_signal.butter(order, Wn, btype=kind)
+        elif family == "chebyshev1":
+            b, a = sp_signal.cheby1(order, rp, Wn, btype=kind)
+        elif family == "chebyshev2":
+            b, a = sp_signal.cheby2(order, rs, Wn, btype=kind)
+        else:
+            b, a = sp_signal.butter(order, Wn, btype=kind)
+        return ("ba", (b, a))
+    if kind not in ("lowpass", "highpass"):
+        raise RuntimeError("Band filtering needs scipy.")
+    if kind == "lowpass":
+        alpha = (2 * fcut / fs) / (2 * fcut / fs + 1)
+        return ("iir1", ("low", alpha))
+    alpha = 1 / (2 * fcut / fs + 1)
+    return ("iir1", ("high", alpha))
+
+
+def apply_filter(y, fs, kind="lowpass", fcut=100.0, order=4,
+                 family="butterworth"):
+    mode, param = _filter_design(fs, kind, fcut, order, family)
+    if mode == "ma":
+        return moving_average(y, param)
+    if mode == "ba":
+        b, a = param
+        if HAVE_SCIPY:
+            return sp_signal.filtfilt(b, a, y)
+        return sp_signal.lfilter(b, a, y)
+    which, alpha = param
+    out = np.empty_like(y, dtype=float)
+    prev = y[0]
+    for i, v in enumerate(y):
+        if which == "low":
+            prev = prev + alpha * (v - prev)
+        else:
+            prev = alpha * (prev + v - y[i - 1]) if i > 0 else v
+        out[i] = prev
+    return out
+
+
+def correlation(y1, y2):
+    if len(y1) != len(y2) or len(y1) < 2:
+        return float("nan")
+    a = y1 - y1.mean(); b = y2 - y2.mean()
+    denom = math.sqrt((a * a).sum() * (b * b).sum())
+    return float((a * b).sum() / denom) if denom > 0 else float("nan")
+
+
+def cross_correlation(y1, y2, mode="full"):
+    a = y1 - y1.mean(); b = y2 - y2.mean()
+    return np.correlate(a, b, mode=mode)
+
+
+def autocorrelation(y, mode="full"):
+    a = y - y.mean()
+    return np.correlate(a, a, mode=mode)
+
+
+def poly_fit(x, y, deg=1):
+    p = np.polyfit(x, y, deg)
+    return p, np.polyval(p, x)
+
+
+def detect_steady_state(y, tol_frac=0.02, window_frac=0.2):
+    n = len(y)
+    w = max(10, int(window_frac * n))
+    if w >= n:
+        return 0
+    thresh = tol_frac * (np.max(y) - np.min(y) + 1e-12)
+    for i in range(0, n - w, max(1, w // 4)):
+        seg = y[i:i + w]
+        nxt = y[i + w:min(i + 2 * w, n)]
+        if len(nxt) < w // 2:
+            break
+        if abs(seg.mean() - nxt.mean()) < thresh and \
+                abs((seg.max() - seg.min()) - (nxt.max() - nxt.min())) < thresh:
+            return i
+    return int(0.5 * n)
+
+
+# ============================================================================
+#  MODULE 4 - ELECTRICAL METRICS
+# ============================================================================
+def rms(y):
+    return float(np.sqrt(np.mean(y * y)))
+
+
+def mean(y):
+    return float(np.mean(y))
+
+
+def fundamental_phasor(t, y, f0):
+    w = 2 * math.pi * f0
+    c = np.mean(y * np.exp(-1j * w * t))
+    return 2 * c
+
+
+def thd(y, fs):
+    N = len(y)
+    y = y - y.mean()
+    Y = np.fft.rfft(y)
+    f = np.fft.rfftfreq(N, d=1.0 / fs)
+    mag = np.abs(Y)
+    if len(mag) < 3:
+        return float("nan"), f, mag
+    k0 = int(np.argmax(mag[1:])) + 1
+    fund = mag[k0]
+    others = np.sqrt(np.sum(mag[1:] ** 2) - fund ** 2)
+    return (100.0 * others / fund if fund > 0 else float("nan")), f, mag
+
+
+def electrical_power(t, v, i, f0):
+    dt = float(np.mean(np.diff(t)))
+    fs = 1.0 / dt
+    Vp = fundamental_phasor(t, v, f0)
+    Ip = fundamental_phasor(t, i, f0)
+    Vrms = abs(Vp) / math.sqrt(2)
+    Irms = abs(Ip) / math.sqrt(2)
+    S = Vrms * Irms
+    phi = math.atan2(Ip.imag, Ip.real) - math.atan2(Vp.imag, Vp.real)
+    P = S * math.cos(phi)
+    Q = S * math.sin(phi)
+    PF = P / S if S > 0 else 0.0
+    p_inst = v * i
+    return {
+        "V_rms": Vrms, "I_rms": Irms, "S": S, "P": P, "Q": Q,
+        "PF": PF, "phi_deg": math.degrees(phi),
+        "p_inst_mean": float(np.mean(p_inst)),
+        "p_inst_max": float(np.max(p_inst)),
+        "p_inst_min": float(np.min(p_inst)),
+        "p_inst_pp": float(np.max(p_inst) - np.min(p_inst)),
+        "p_inst": p_inst,
+        "fs": fs,
+    }
+
+
+def torque_ripple(Tr, avg=None, method="peak"):
+    Tmax = float(np.max(Tr)); Tmin = float(np.min(Tr))
+    Tavg = float(avg if avg is not None else np.mean(Tr))
+    Trms = rms(Tr)
+    if method == "peak":
+        return 100.0 * (Tmax - Tmin) / Tavg if Tavg != 0 else float("nan")
+    if method == "halfpp":
+        return 100.0 * (Tmax - Tmin) / (2 * Tavg) if Tavg != 0 else float("nan")
+    if method == "rms":
+        return 100.0 * float(np.std(Tr)) / Tavg if Tavg != 0 else float("nan")
+    if method == "rmspeak":
+        return 100.0 * (Tmax - Tmin) / (2 * Trms) if Trms != 0 else float("nan")
+    return float("nan")
+
+
+# ============================================================================
+#  MODULE 5 - TRANSFORMER
+# ============================================================================
+def transformer_analysis(t, v1, i1, v2, i2, f0, R1=None, R2=None):
+    p1 = electrical_power(t, v1, i1, f0)
+    p2 = electrical_power(t, v2, i2, f0)
+    ratio_v = p1["V_rms"] / p2["V_rms"] if p2["V_rms"] else float("nan")
+    ratio_i = p2["I_rms"] / p1["I_rms"] if p1["I_rms"] else float("nan")
+    eta = 100.0 * p2["P"] / p1["P"] if p1["P"] else float("nan")
+    copper = 0.0
+    if R1 is not None:
+        copper += R1 * p1["I_rms"] ** 2
+    if R2 is not None:
+        copper += R2 * p2["I_rms"] ** 2
+    core = max(0.0, p1["P"] - p2["P"] - copper) if p1["P"] > p2["P"] else 0.0
+    return {
+        "V1_rms": p1["V_rms"], "I1_rms": p1["I_rms"],
+        "V2_rms": p2["V_rms"], "I2_rms": p2["I_rms"],
+        "P_in": p1["P"], "P_out": p2["P"],
+        "Q_in": p1["Q"], "Q_out": p2["Q"],
+        "ratio_V": ratio_v, "ratio_I": ratio_i,
+        "copper_loss": copper, "core_loss": core,
+        "total_loss": p1["P"] - p2["P"],
+        "efficiency_pct": eta,
+    }
+
+
+# ============================================================================
+#  MODULE 6 - MACHINE
+# ============================================================================
+def machine_analysis(t, v, i, Tr, speed_rpm, f0, poles=4,
+                     p_loss_stator=None, p_loss_rotor=None):
+    p = electrical_power(t, v, i, f0)
+    T_avg = float(np.mean(Tr))
+    T_max = float(np.max(Tr))
+    T_min = float(np.min(Tr))
+    T_rip = torque_ripple(Tr, T_avg, method="peak")
+    omega_m = speed_rpm * 2 * math.pi / 60.0
+    P_mech = T_avg * omega_m
+    n_sync_rpm = 120.0 * f0 / poles
+    slip = (n_sync_rpm - speed_rpm) / n_sync_rpm * 100.0 if n_sync_rpm else float("nan")
+    P_airgap = P_mech + (p_loss_rotor if p_loss_rotor else 0.0)
+    P_in = p["P"] * 3
+    eta = 100.0 * P_mech / P_in if P_in else float("nan")
+    return {
+        "T_avg": T_avg, "T_max": T_max, "T_min": T_min,
+        "T_ripple_pct": T_rip,
+        "speed_rpm": speed_rpm, "slip_pct": slip,
+        "P_in_3ph": P_in, "P_mech": P_mech, "P_airgap": P_airgap,
+        "power_factor": p["PF"], "efficiency_pct": eta,
+        "stator_loss": p_loss_stator, "rotor_loss": p_loss_rotor,
+    }
+
+
+# ============================================================================
+#  MODULE 7 - INTERVAL SELECTOR
+# ============================================================================
+def interval_full(t):
+    return 0, len(t) - 1
+
+
+def interval_by_time(t, tmin, tmax):
+    m = (t >= tmin) & (t <= tmax)
+    idx = np.where(m)[0]
+    if len(idx) == 0:
+        return 0, len(t) - 1
+    return int(idx[0]), int(idx[-1])
+
+
+def interval_last_cycles(t, f0, n_cycles=5):
+    T = 1.0 / f0
+    tmax = t[-1]
+    tmin = max(t[0], tmax - n_cycles * T)
+    return interval_by_time(t, tmin, tmax)
+
+
+def interval_steady_state(t, y):
+    i0 = detect_steady_state(y)
+    return int(i0), len(t) - 1
+
+
+# ============================================================================
+#  MODULE 8 - PLOT HELPERS
+# ============================================================================
+def make_figure(nrows=1, ncols=1, figsize=(8, 5)):
+    fig = Figure(figsize=figsize, tight_layout=True)
+    axes = fig.subplots(nrows, ncols, squeeze=False)
+    return fig, axes
+
+
+# ============================================================================
+#  MODULE 9 - COMPARISON
+# ============================================================================
+def compare(y1, y2):
+    n = min(len(y1), len(y2))
+    a = y1[:n]; b = y2[:n]
+    diff = a - b
+    denom = np.where(np.abs(a) > 1e-12, a, 1.0)
+    rel = 100.0 * diff / denom
+    return {
+        "abs_max": float(np.max(np.abs(diff))),
+        "abs_mean": float(np.mean(np.abs(diff))),
+        "abs_rms": float(np.sqrt(np.mean(diff ** 2))),
+        "rel_max_pct": float(np.nanmax(np.abs(rel))),
+        "rel_mean_pct": float(np.nanmean(np.abs(rel))),
+        "correlation": correlation(a, b),
+    }
+
+
+# ============================================================================
+#  MAIN DIALOG
+# ============================================================================
+class ElmerCircuitDialog(QtWidgets.QDialog):
+
+    def __init__(self, ds_a, ds_b=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Elmer Circuit Analyzer v2.2")
+        self.resize(1400, 900)
+
+        self.ds = ds_a
+        self.ds_b = ds_b
+        self.current_path = ds_a["path"]
+
+        self._rebind_ds(ds_a)
+        self._build_ui()
+
+    # ------------------------------------------------------------- helpers
+    def _rebind_ds(self, ds):
+        self.ds = ds
+        self.data = ds["data"]
+        self.names = ds["names"]
+        self.units = ds["units"]
+        self.time = ds["time"]
+
+    # ---------------------------------------------------------------- UI
+    def _build_ui(self):
+        main = QtWidgets.QVBoxLayout(self)
+        self.tabs = QtWidgets.QTabWidget()
+
+        self.tabs.addTab(self._tab_plot(),       "Plot")
+        self.tabs.addTab(self._tab_stats(),      "Table / Stats")
+        self.tabs.addTab(self._tab_fft(),        "FFT / Harmonics")
+        self.tabs.addTab(self._tab_power(),      "Power / Machine")
+        self.tabs.addTab(self._tab_math(),       "Math / Filters")
+        self.tabs.addTab(self._tab_compare(),    "Compare")
+        self.tabs.addTab(self._tab_export(),     "Export / Report")
+
+        main.addWidget(self.tabs)
+
+        bar = QtWidgets.QHBoxLayout()
+        self.info_label = QtWidgets.QLabel("")
+        bar.addWidget(self.info_label)
+        self._refresh_info_label()
+        bar.addStretch(1)
+
+        self.reload_btn = QtWidgets.QPushButton("⟳ Reload data")
+        self.reload_btn.setToolTip(
+            "Re-read the same .dat/.names file from disk and refresh all tabs.")
+        self.reload_btn.clicked.connect(self._reload_data)
+        bar.addWidget(self.reload_btn)
+
+        close = QtWidgets.QPushButton("Close")
+        close.clicked.connect(self.accept)
+        bar.addWidget(close)
+        main.addLayout(bar)
+
+    def _refresh_info_label(self):
+        self.info_label.setText(
+            "Loaded: %d rows x %d signals" % self.data.shape)
+
+    # ------------------------------------------------------------- reload
+    def _reload_data(self):
+        """Re-read current_path from disk and rebuild everything."""
+        try:
+            new_ds = load_elmer_circuit(self.current_path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(
+                self, "Reload error", "Could not reload:\n%s" % e)
+            return
+
+        # Snapshot current selections so we can restore them
+        old_plot_sel   = set(self._plot_sel)
+        old_stats_sel  = set(self._stats_sel)
+        old_fft_idx    = self.fft_combo.currentData() if self.fft_combo.count() else -1
+        old_math_idx   = self.math_combo.currentData() if self.math_combo.count() else -1
+        old_math_idx2  = (self.math_second.currentData()
+                          if self.math_second.count() else -1)
+        old_pf = (self.pf_v.currentData(), self.pf_i.currentData(),
+                  self.pf_torque.currentData(), self.pf_speed.currentData()) \
+                 if self.pf_v.count() else (None, None, None, None)
+        old_cmp_a_idx  = self.cmp_a.currentData() if self.cmp_a.count() else None
+        old_cmp_b_idx  = self.cmp_b.currentData() if self.cmp_b.count() else None
+
+        self._rebind_ds(new_ds)
+        new_n = len(self.names)
+        self._refresh_info_label()
+
+        # Rebuild plot tree
+        self.plot_tree.blockSignals(True)
+        self.plot_tree.clear()
+        self._populate_tree(self.plot_tree, self._plot_changed)
+        self.plot_tree.blockSignals(False)
+        self._restore_checks(self.plot_tree, old_plot_sel & set(range(new_n)))
+        self._plot_sel = self._checked(self.plot_tree)
+
+        # Rebuild stats tree
+        self.stats_tree.blockSignals(True)
+        self.stats_tree.clear()
+        self._populate_tree(self.stats_tree, self._stats_changed)
+        self.stats_tree.blockSignals(False)
+        self._restore_checks(self.stats_tree, old_stats_sel & set(range(new_n)))
+        self._stats_sel = self._checked(self.stats_tree)
+
+        # Rebuild combo boxes
+        def rebuild_combo(cb, items, chosen):
+            cb.blockSignals(True)
+            cb.clear()
+            for i, n in items:
+                cb.addItem(n, i)
+            if chosen is not None:
+                pos = cb.findData(chosen)
+                if pos >= 0:
+                    cb.setCurrentIndex(pos)
+            cb.blockSignals(False)
+
+        idx_name_pairs = list(enumerate(self.names))
+        rebuild_combo(self.fft_combo,  idx_name_pairs, old_fft_idx)
+        rebuild_combo(self.math_combo, idx_name_pairs, old_math_idx)
+
+        # math_second has a header item
+        self.math_second.blockSignals(True)
+        self.math_second.clear()
+        self.math_second.addItem("-- second signal --", -1)
+        for i, n in idx_name_pairs:
+            self.math_second.addItem(n, i)
+        if old_math_idx2 is not None:
+            pos = self.math_second.findData(old_math_idx2)
+            if pos >= 0: self.math_second.setCurrentIndex(pos)
+        self.math_second.blockSignals(False)
+
+        rebuild_combo(self.pf_v,       idx_name_pairs, old_pf[0])
+        rebuild_combo(self.pf_i,       idx_name_pairs, old_pf[1])
+        rebuild_combo(self.pf_torque,  idx_name_pairs, old_pf[2])
+        rebuild_combo(self.pf_speed,   idx_name_pairs, old_pf[3])
+
+        # cmp_a rebuilt here
+        rebuild_combo(self.cmp_a, idx_name_pairs, old_cmp_a_idx)
+
+        # If a second data set is present, reload it from disk then refill cmp_b
+        if self.ds_b is not None:
+            try:
+                self.ds_b = load_elmer_circuit(self.ds_b["path"])
+            except Exception:
+                pass  # keep the stale copy silently
+        self.cmp_b.blockSignals(True)
+        self.cmp_b.clear()
+        if self.ds_b is not None:
+            for i, n in enumerate(self.ds_b["names"]):
+                self.cmp_b.addItem(n, i)
+            if old_cmp_b_idx is not None:
+                pos = self.cmp_b.findData(old_cmp_b_idx)
+                if pos >= 0:
+                    self.cmp_b.setCurrentIndex(pos)
+        self.cmp_b.blockSignals(False)
+
+        # Refresh displayed ranges
+        self._fill_range()
+        self._fill_power_range()
+        if self.time is not None:
+            self.fft_tmin.setText("%g" % float(self.time.min()))
+            self.fft_tmax.setText("%g" % float(self.time.max()))
+
+        # Redraw
+        self._redraw_plot()
+
+    def _populate_tree(self, tree, on_change):
+        tree.setHeaderLabels(["Signal", ""])
+        tree.setColumnWidth(0, 260)
+        for group, items in group_signals(self.names).items():
+            root = QtWidgets.QTreeWidgetItem([group, ""])
+            root.setFlags(root.flags() | QtCore.Qt.ItemIsUserCheckable)
+            root.setCheckState(0, QtCore.Qt.Unchecked)
+            for idx, nm in items:
+                u = self.units[idx]
+                child = QtWidgets.QTreeWidgetItem(
+                    [nm + (("  [%s]" % u) if u else ""), ""])
+                child.setData(0, QtCore.Qt.UserRole, idx)
+                child.setFlags(child.flags() | QtCore.Qt.ItemIsUserCheckable)
+                child.setCheckState(0, QtCore.Qt.Unchecked)
+                root.addChild(child)
+            tree.addTopLevelItem(root)
+            root.setExpanded(True)
+        tree.itemChanged.connect(on_change)
+
+    def _restore_checks(self, tree, wanted):
+        def walk(it):
+            if it.childCount() == 0:
+                idx = it.data(0, QtCore.Qt.UserRole)
+                if idx in wanted:
+                    it.setCheckState(0, QtCore.Qt.Checked)
+            else:
+                for i in range(it.childCount()):
+                    walk(it.child(i))
+        tree.blockSignals(True)
+        for i in range(tree.topLevelItemCount()):
+            walk(tree.topLevelItem(i))
+        tree.blockSignals(False)
+
+    def _get_time_axis(self):
+        return self.time if self.time is not None else np.arange(self.data.shape[0])
+
+    def _make_signal_tree(self, on_change, checked=False):
+        tree = QtWidgets.QTreeWidget()
+        self._populate_tree(tree, on_change)
+        if checked:
+            self._set_all(tree, True)
+        return tree
+
+    @staticmethod
+    def _propagate(item, tree):
+        if item.childCount() > 0:
+            tree.blockSignals(True)
+            for i in range(item.childCount()):
+                item.child(i).setCheckState(0, item.checkState(0))
+            tree.blockSignals(False)
+
+    @staticmethod
+    def _checked(tree):
+        out = set()
+        def walk(it):
+            if it.childCount() == 0:
+                idx = it.data(0, QtCore.Qt.UserRole)
+                if idx is not None and it.checkState(0) == QtCore.Qt.Checked:
+                    out.add(idx)
+            else:
+                for i in range(it.childCount()):
+                    walk(it.child(i))
+        for i in range(tree.topLevelItemCount()):
+            walk(tree.topLevelItem(i))
+        return out
+
+    @staticmethod
+    def _set_all(tree, state):
+        tree.blockSignals(True)
+        st = QtCore.Qt.Checked if state else QtCore.Qt.Unchecked
+        for i in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(i)
+            top.setCheckState(0, st)
+            for j in range(top.childCount()):
+                top.child(j).setCheckState(0, st)
+        tree.blockSignals(False)
+
+    # ------------------------------------------------------------- PLOT
+    def _tab_plot(self):
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w)
+
+        self.plot_tree = self._make_signal_tree(self._plot_changed)
+        self._plot_sel = set()
+
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(QtWidgets.QLabel("Plot type:"))
+        self.plot_type = QtWidgets.QComboBox()
+        self.plot_type.addItems([
+            "time", "histogram", "cumulative integral",
+            "xy scatter (2 signals)", "autocorrelation"])
+        top.addWidget(self.plot_type)
+        self.plot_logx = QtWidgets.QCheckBox("log X")
+        self.plot_logy = QtWidgets.QCheckBox("log Y")
+        top.addWidget(self.plot_logx)
+        top.addWidget(self.plot_logy)
+        self.plot_grid = QtWidgets.QCheckBox("grid")
+        self.plot_grid.setChecked(True)
+        top.addWidget(self.plot_grid)
+        btn = QtWidgets.QPushButton("Redraw")
+        btn.clicked.connect(self._redraw_plot)
+        top.addWidget(btn)
+        top.addStretch(1)
+        rv.addLayout(top)
+
+        self.plot_fig = Figure(figsize=(6, 4), tight_layout=True)
+        self.plot_canvas = FigureCanvas(self.plot_fig)
+        self.plot_toolbar = NavigationToolbar(self.plot_canvas, right)
+        rv.addWidget(self.plot_toolbar)
+        rv.addWidget(self.plot_canvas)
+
+        split = QtWidgets.QSplitter()
+        split.addWidget(self.plot_tree); split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        h.addWidget(split)
+        return w
+
+    def _plot_changed(self, item, col):
+        self._propagate(item, self.plot_tree)
+        self._plot_sel = self._checked(self.plot_tree)
+        self._redraw_plot()
+
+    def _redraw_plot(self):
+        fig = self.plot_fig
+        fig.clear()
+        ax = fig.add_subplot(111)
+        grid = self.plot_grid.isChecked()
+        ax.grid(grid, alpha=0.3)
+
+        x = self._get_time_axis()
+        ptype = self.plot_type.currentText()
+        sel = sorted(self._plot_sel)
+
+        if not sel:
+            self.plot_canvas.draw_idle()
+            return
+
+        if ptype == "time":
+            for idx in sel:
+                ax.plot(x, self.data[:, idx], lw=1.2, label=self.names[idx])
+            ax.set_xlabel("time" if self.time is not None else "sample")
+            ax.legend(fontsize=8, ncol=2)
+
+        elif ptype == "histogram":
+            for idx in sel:
+                ax.hist(self.data[:, idx], bins=60, alpha=0.5,
+                        label=self.names[idx], density=True)
+            ax.set_xlabel("value"); ax.set_ylabel("density")
+            ax.legend(fontsize=8)
+
+        elif ptype == "cumulative integral":
+            for idx in sel:
+                ax.plot(x, integral(x, self.data[:, idx]), lw=1.2,
+                        label="∫ " + self.names[idx])
+            ax.set_xlabel("time"); ax.legend(fontsize=8)
+
+        elif ptype == "xy scatter (2 signals)":
+            if len(sel) == 2:
+                ax.scatter(self.data[:, sel[0]], self.data[:, sel[1]],
+                           s=4, alpha=0.6)
+                ax.set_xlabel(self.names[sel[0]])
+                ax.set_ylabel(self.names[sel[1]])
+            else:
+                ax.text(0.5, 0.5, "Check exactly 2 signals",
+                        ha="center", va="center", transform=ax.transAxes)
+
+        elif ptype == "autocorrelation":
+            for idx in sel:
+                ac = autocorrelation(self.data[:, idx])
+                n = len(ac)
+                lags = np.arange(-(n // 2), n // 2 + 1) if n % 2 else \
+                       np.arange(-n // 2, n // 2)
+                ax.plot(lags[:len(ac)], ac, lw=1.2, label=self.names[idx])
+            ax.set_xlabel("lag"); ax.legend(fontsize=8)
+
+        if self.plot_logx.isChecked():
+            try: ax.set_xscale("log")
+            except Exception: pass
+        if self.plot_logy.isChecked():
+            try: ax.set_yscale("log")
+            except Exception: pass
+
+        self.plot_canvas.draw_idle()
+
+    # ------------------------------------------------------------ STATS
+    def _tab_stats(self):
+        w = QtWidgets.QWidget()
+        outer = QtWidgets.QHBoxLayout(w)
+
+        left = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(left)
+        lv.addWidget(QtWidgets.QLabel("<b>Signals in table</b>"))
+        self.stats_tree = self._make_signal_tree(self._stats_changed)
+        lv.addLayout(self._all_none_row(self.stats_tree, "stats"))
+        lv.addWidget(self.stats_tree, 1)
+
+        right = QtWidgets.QWidget()
+        rv = QtWidgets.QVBoxLayout(right)
+
+        iv = QtWidgets.QHBoxLayout()
+        iv.addWidget(QtWidgets.QLabel("Interval:"))
+        self.iv_mode = QtWidgets.QComboBox()
+        self.iv_mode.addItems(["full", "custom t-range", "last N cycles",
+                               "steady state (auto)"])
+        iv.addWidget(self.iv_mode)
+        iv.addWidget(QtWidgets.QLabel("tmin:"))
+        self.iv_tmin = QtWidgets.QLineEdit()
+        iv.addWidget(self.iv_tmin)
+        iv.addWidget(QtWidgets.QLabel("tmax:"))
+        self.iv_tmax = QtWidgets.QLineEdit()
+        iv.addWidget(self.iv_tmax)
+        iv.addWidget(QtWidgets.QLabel("N cyc:"))
+        self.iv_ncyc = QtWidgets.QLineEdit("5")
+        self.iv_ncyc.setFixedWidth(50)
+        iv.addWidget(self.iv_ncyc)
+        iv.addWidget(QtWidgets.QLabel("f0 [Hz]:"))
+        self.iv_f0 = QtWidgets.QLineEdit("50")
+        self.iv_f0.setFixedWidth(60)
+        iv.addWidget(self.iv_f0)
+        rv.addLayout(iv)
+        self._fill_range()
+
+        row = QtWidgets.QHBoxLayout()
+        self.metrics = {}
+        for key, default in [("mean", True), ("rms", True), ("min", True),
+                             ("max", True), ("pp", True), ("std", True),
+                             ("thd", True), ("crest", False), ("acrms", False)]:
+            cb = QtWidgets.QCheckBox(key); cb.setChecked(default)
+            self.metrics[key] = cb; row.addWidget(cb)
+        self.compute_btn = QtWidgets.QPushButton("Compute")
+        self.compute_btn.clicked.connect(self._compute_stats)
+        row.addWidget(self.compute_btn)
+        row.addStretch(1)
+        rv.addLayout(row)
+
+        self.stats_table = QtWidgets.QTableWidget()
+        rv.addWidget(self.stats_table, 1)
+        exp = QtWidgets.QPushButton("Export CSV…")
+        exp.clicked.connect(self._export_stats_csv)
+        rv.addWidget(exp, 0, QtCore.Qt.AlignRight)
+
+        split = QtWidgets.QSplitter()
+        split.addWidget(left); split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        outer.addWidget(split)
+        self._stats_sel = set()
+        return w
+
+    def _all_none_row(self, tree, which):
+        row = QtWidgets.QHBoxLayout()
+        b1 = QtWidgets.QPushButton("Select all")
+        b2 = QtWidgets.QPushButton("Select none")
+        def do_all():
+            self._set_all(tree, True)
+            if which == "stats":
+                self._stats_sel = self._checked(tree)
+            else:
+                self._plot_sel = self._checked(tree)
+                self._redraw_plot()
+        def do_none():
+            self._set_all(tree, False)
+            if which == "stats":
+                self._stats_sel = set()
+            else:
+                self._plot_sel = set()
+                self._redraw_plot()
+        b1.clicked.connect(do_all); b2.clicked.connect(do_none)
+        row.addWidget(b1); row.addWidget(b2)
+        return row
+
+    def _stats_changed(self, item, col):
+        self._propagate(item, self.stats_tree)
+        self._stats_sel = self._checked(self.stats_tree)
+
+    def _fill_range(self):
+        if self.time is not None:
+            self.iv_tmin.setText("%g" % float(self.time.min()))
+            self.iv_tmax.setText("%g" % float(self.time.max()))
+        else:
+            self.iv_tmin.setText("0")
+            self.iv_tmax.setText(str(self.data.shape[0] - 1))
+
+    def _resolve_interval(self):
+        mode = self.iv_mode.currentText()
+        x = self._get_time_axis()
+        if self.time is None:
+            if mode == "custom t-range":
+                try:
+                    return int(float(self.iv_tmin.text())), int(float(self.iv_tmax.text()))
+                except Exception:
+                    return 0, len(x) - 1
+            return 0, len(x) - 1
+        if mode == "full":
+            return 0, len(x) - 1
+        if mode == "custom t-range":
+            try:
+                return interval_by_time(x, float(self.iv_tmin.text()),
+                                        float(self.iv_tmax.text()))
+            except Exception:
+                return 0, len(x) - 1
+        if mode == "last N cycles":
+            try:
+                n = int(self.iv_ncyc.text()); f0 = float(self.iv_f0.text())
+                return interval_last_cycles(x, f0, n)
+            except Exception:
+                return 0, len(x) - 1
+        if mode == "steady state (auto)":
+            sig_idx = next(iter(self._stats_sel), 0)
+            return interval_steady_state(x, self.data[:, sig_idx])
+        return 0, len(x) - 1
+
+    def _compute_stats(self):
+        if not self._stats_sel:
+            QtWidgets.QMessageBox.information(
+                self, "No signals",
+                "Check at least one signal on the left.")
+            return
+        i0, i1 = self._resolve_interval()
+        if i1 <= i0:
+            QtWidgets.QMessageBox.warning(self, "Bad interval", "i1 <= i0")
+            return
+        seg = self.data[i0:i1 + 1, :]
+        t_seg = self._get_time_axis()[i0:i1 + 1]
+        dt = float(np.mean(np.diff(t_seg))) if len(t_seg) > 1 else 1.0
+        fs = 1.0 / dt if dt > 0 else 1.0
+
+        cols = [k for k, cb in self.metrics.items() if cb.isChecked()]
+        headers = ["Signal"] + cols
+        self.stats_table.clear()
+        self.stats_table.setColumnCount(len(headers))
+        self.stats_table.setHorizontalHeaderLabels(headers)
+        sel = sorted(self._stats_sel)
+        self.stats_table.setRowCount(len(sel))
+
+        for r, i in enumerate(sel):
+            y = seg[:, i]
+            self.stats_table.setItem(r, 0, QtWidgets.QTableWidgetItem(self.names[i]))
+            col = 1
+            thd_v = None
+            for k in cols:
+                if k == "mean":
+                    val = mean(y)
+                elif k == "rms":
+                    val = rms(y)
+                elif k == "min":
+                    val = float(np.min(y))
+                elif k == "max":
+                    val = float(np.max(y))
+                elif k == "pp":
+                    val = float(np.max(y) - np.min(y))
+                elif k == "std":
+                    val = float(np.std(y))
+                elif k == "thd":
+                    if thd_v is None:
+                        thd_v, _, _ = thd(y, fs)
+                    val = thd_v
+                elif k == "crest":
+                    val = float(np.max(np.abs(y)) / rms(y)) if rms(y) > 0 else float("nan")
+                elif k == "acrms":
+                    val = float(np.sqrt(np.mean((y - y.mean()) ** 2)))
+                else:
+                    val = float("nan")
+                it = QtWidgets.QTableWidgetItem("%.6g" % val)
+                it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                self.stats_table.setItem(r, col, it)
+                col += 1
+
+        self.stats_table.resizeColumnsToContents()
+
+    def _export_stats_csv(self):
+        if self.stats_table.rowCount() == 0:
+            QtWidgets.QMessageBox.information(self, "Nothing", "Compute first.")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export stats CSV", "", "CSV (*.csv)")
+        if not path: return
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            hdr = [self.stats_table.horizontalHeaderItem(c).text()
+                   for c in range(self.stats_table.columnCount())]
+            w.writerow(hdr)
+            for r in range(self.stats_table.rowCount()):
+                row = []
+                for c in range(self.stats_table.columnCount()):
+                    it = self.stats_table.item(r, c)
+                    row.append(it.text() if it else "")
+                w.writerow(row)
+        QtWidgets.QMessageBox.information(self, "OK", "Saved " + path)
+
+    # -------------------------------------------------------------- FFT
+    def _tab_fft(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Signal:"))
+        self.fft_combo = QtWidgets.QComboBox()
+        for i, n in enumerate(self.names):
+            self.fft_combo.addItem(n, i)
+        row.addWidget(self.fft_combo, 1)
+
+        row.addWidget(QtWidgets.QLabel("tmin:"))
+        self.fft_tmin = QtWidgets.QLineEdit(); row.addWidget(self.fft_tmin)
+        row.addWidget(QtWidgets.QLabel("tmax:"))
+        self.fft_tmax = QtWidgets.QLineEdit(); row.addWidget(self.fft_tmax)
+
+        row.addWidget(QtWidgets.QLabel("Window:"))
+        self.fft_win = QtWidgets.QComboBox()
+        self.fft_win.addItems(["none", "hann", "hamming", "blackman", "rectangular"])
+        row.addWidget(self.fft_win)
+
+        row.addWidget(QtWidgets.QLabel("Detrend:"))
+        self.fft_detrend = QtWidgets.QComboBox()
+        self.fft_detrend.addItems(["none", "constant", "linear"])
+        row.addWidget(self.fft_detrend)
+
+        row.addWidget(QtWidgets.QLabel("Style:"))
+        self.fft_style = QtWidgets.QComboBox()
+        self.fft_style.addItems(["line", "stem", "bar", "fill"])
+        row.addWidget(self.fft_style)
+        self.fft_logy = QtWidgets.QCheckBox("log Y")
+        row.addWidget(self.fft_logy)
+
+        btn = QtWidgets.QPushButton("Compute FFT")
+        btn.clicked.connect(self._compute_fft)
+        row.addWidget(btn)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self.fft_fig = Figure(figsize=(6, 4), tight_layout=True)
+        self.fft_canvas = FigureCanvas(self.fft_fig)
+        self.fft_toolbar = NavigationToolbar(self.fft_canvas, w)
+        v.addWidget(self.fft_toolbar)
+        v.addWidget(self.fft_canvas, 1)
+
+        v.addWidget(QtWidgets.QLabel("Top peaks:"))
+        self.peak_table = QtWidgets.QTableWidget()
+        self.peak_table.setColumnCount(3)
+        self.peak_table.setHorizontalHeaderLabels(
+            ["Freq [Hz]", "Amplitude", "Phase [deg]"])
+        self.peak_table.setMaximumHeight(180)
+        v.addWidget(self.peak_table)
+
+        if self.time is not None:
+            self.fft_tmin.setText("%g" % float(self.time.min()))
+            self.fft_tmax.setText("%g" % float(self.time.max()))
+        return w
+
+    def _compute_fft(self):
+        idx = self.fft_combo.currentData()
+        if idx is None:
+            return
+        y_full = self.data[:, idx]
+        x = self._get_time_axis()
+
+        if self.time is not None:
+            try:
+                i0, i1 = interval_by_time(x, float(self.fft_tmin.text()),
+                                          float(self.fft_tmax.text()))
+            except Exception:
+                QtWidgets.QMessageBox.warning(self, "FFT", "Invalid interval"); return
+        else:
+            i0, i1 = 0, len(y_full) - 1
+        y = y_full[i0:i1 + 1]
+        if len(y) < 8:
+            QtWidgets.QMessageBox.warning(self, "FFT", "Interval too short."); return
+        t_seg = x[i0:i1 + 1]
+        dt = float(np.mean(np.diff(t_seg)))
+        fs = 1.0 / dt
+
+        det = self.fft_detrend.currentText()
+        if det == "constant":
+            y = y - np.mean(y)
+        elif det == "linear":
+            p = np.polyfit(np.arange(len(y)), y, 1)
+            y = y - np.polyval(p, np.arange(len(y)))
+
+        win = self.fft_win.currentText()
+        w = {"hann": np.hanning, "hamming": np.hamming,
+             "blackman": np.blackman,
+             "rectangular": lambda n: np.ones(n)}.get(win)
+        if w is not None:
+            ww = w(len(y)); gain = ww.sum() / len(y); y = y * ww / gain
+
+        N = len(y)
+        Y = np.fft.rfft(y)
+        f = np.fft.rfftfreq(N, d=dt)
+        amp = 2.0 * np.abs(Y) / N
+        amp[0] *= 0.5
+        if N % 2 == 0: amp[-1] *= 0.5
+        phase = np.angle(Y, deg=True)
+
+        self.fft_fig.clear()
+        ax = self.fft_fig.add_subplot(111)
+        style = self.fft_style.currentText()
+        if style == "line":
+            ax.plot(f, amp, lw=1.0)
+        elif style == "stem":
+            ax.stem(f, amp, basefmt=" ")
+        elif style == "bar":
+            df = float(np.mean(np.diff(f))) if len(f) > 1 else 0.5
+            ax.bar(f, amp, width=df * 0.85, align="center")
+        elif style == "fill":
+            ax.fill_between(f, 0, amp, alpha=0.5)
+            ax.plot(f, amp, lw=1.0)
+
+        if self.fft_logy.isChecked():
+            ax.set_yscale("log")
+        ax.set_xlabel("Frequency [Hz]"); ax.set_ylabel("Amplitude")
+        ax.grid(True, alpha=0.3, which="both")
+        ax.set_title("FFT of %s (fs=%.4g Hz, N=%d)" % (self.names[idx], fs, N))
+        self.fft_canvas.draw_idle()
+
+        k = min(20, len(f) - 1)
+        if k > 0:
+            order = np.argsort(amp[1:])[::-1][:k] + 1
+            self.peak_table.setRowCount(len(order))
+            for r, j in enumerate(order):
+                self.peak_table.setItem(r, 0, QtWidgets.QTableWidgetItem("%.6g" % f[j]))
+                self.peak_table.setItem(r, 1, QtWidgets.QTableWidgetItem("%.6g" % amp[j]))
+                self.peak_table.setItem(r, 2, QtWidgets.QTableWidgetItem("%.4g" % phase[j]))
+            self.peak_table.resizeColumnsToContents()
+
+    # ------------------------------------------------------ POWER/MACHINE
+    def _tab_power(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        form = QtWidgets.QGridLayout()
+        v.addLayout(form)
+
+        def add_row(r, label, widget):
+            form.addWidget(QtWidgets.QLabel(label), r, 0)
+            form.addWidget(widget, r, 1)
+
+        self.pf_f0 = QtWidgets.QLineEdit("50")
+        add_row(0, "Fundamental freq f0 [Hz]:", self.pf_f0)
+
+        def combo(names):
+            c = QtWidgets.QComboBox()
+            for i, n in enumerate(names):
+                c.addItem(n, i)
+            return c
+
+        self.pf_v = combo(self.names)
+        self.pf_i = combo(self.names)
+        self.pf_torque = combo(self.names)
+        self.pf_speed = combo(self.names)
+
+        add_row(1, "Voltage signal:", self.pf_v)
+        add_row(2, "Current signal:", self.pf_i)
+        add_row(3, "Torque signal:", self.pf_torque)
+        add_row(4, "Speed [rpm] signal:", self.pf_speed)
+
+        self.pf_poles = QtWidgets.QLineEdit("4")
+        add_row(5, "Machine poles:", self.pf_poles)
+
+        self.tr_def = QtWidgets.QComboBox()
+        self.tr_def.addItems(["peak", "halfpp", "rms", "rmspeak"])
+        add_row(6, "Torque ripple definition:", self.tr_def)
+
+        # Independent interval selector for the Power/Machine tab
+        iv_box = QtWidgets.QGroupBox("Calculation interval")
+        ivl = QtWidgets.QHBoxLayout(iv_box)
+
+        ivl.addWidget(QtWidgets.QLabel("Mode:"))
+        self.pf_iv_mode = QtWidgets.QComboBox()
+        self.pf_iv_mode.addItems(["full", "custom t-range",
+                                  "last N cycles", "steady state (auto)"])
+        ivl.addWidget(self.pf_iv_mode)
+
+        ivl.addWidget(QtWidgets.QLabel("tmin:"))
+        self.pf_iv_tmin = QtWidgets.QLineEdit()
+        self.pf_iv_tmin.setFixedWidth(90)
+        ivl.addWidget(self.pf_iv_tmin)
+
+        ivl.addWidget(QtWidgets.QLabel("tmax:"))
+        self.pf_iv_tmax = QtWidgets.QLineEdit()
+        self.pf_iv_tmax.setFixedWidth(90)
+        ivl.addWidget(self.pf_iv_tmax)
+
+        ivl.addWidget(QtWidgets.QLabel("N cyc:"))
+        self.pf_iv_ncyc = QtWidgets.QLineEdit("5")
+        self.pf_iv_ncyc.setFixedWidth(50)
+        ivl.addWidget(self.pf_iv_ncyc)
+
+        ivl.addWidget(QtWidgets.QLabel("f0 [Hz]:"))
+        self.pf_iv_f0 = QtWidgets.QLineEdit("50")
+        self.pf_iv_f0.setFixedWidth(60)
+        ivl.addWidget(self.pf_iv_f0)
+
+        ivl.addStretch(1)
+        v.addWidget(iv_box)
+
+        self._fill_power_range()
+
+        btn = QtWidgets.QPushButton("Analyse Power / Machine")
+        btn.clicked.connect(self._compute_power)
+        v.addWidget(btn)
+
+        self.power_out = QtWidgets.QTableWidget()
+        self.power_out.setColumnCount(3)
+        self.power_out.setHorizontalHeaderLabels(["Parameter", "Value", "Unit"])
+        v.addWidget(self.power_out, 1)
+        return w
+
+    def _fill_power_range(self):
+        if self.time is not None:
+            self.pf_iv_tmin.setText("%g" % float(self.time.min()))
+            self.pf_iv_tmax.setText("%g" % float(self.time.max()))
+        else:
+            self.pf_iv_tmin.setText("0")
+            self.pf_iv_tmax.setText(str(self.data.shape[0] - 1))
+
+    def _resolve_power_interval(self):
+        mode = self.pf_iv_mode.currentText()
+        x = self._get_time_axis()
+        if self.time is None:
+            if mode == "custom t-range":
+                try:
+                    return int(float(self.pf_iv_tmin.text())), \
+                           int(float(self.pf_iv_tmax.text()))
+                except Exception:
+                    return 0, len(x) - 1
+            return 0, len(x) - 1
+        if mode == "full":
+            return 0, len(x) - 1
+        if mode == "custom t-range":
+            try:
+                return interval_by_time(x, float(self.pf_iv_tmin.text()),
+                                        float(self.pf_iv_tmax.text()))
+            except Exception:
+                return 0, len(x) - 1
+        if mode == "last N cycles":
+            try:
+                n = int(self.pf_iv_ncyc.text())
+                f0 = float(self.pf_iv_f0.text())
+                return interval_last_cycles(x, f0, n)
+            except Exception:
+                return 0, len(x) - 1
+        if mode == "steady state (auto)":
+            sig_idx = self.pf_i.currentData()
+            if sig_idx is None:
+                sig_idx = 0
+            return interval_steady_state(x, self.data[:, sig_idx])
+        return 0, len(x) - 1
+
+    def _compute_power(self):
+        i0, i1 = self._resolve_power_interval()
+        if i1 <= i0:
+            QtWidgets.QMessageBox.warning(self, "Bad interval", "i1 <= i0"); return
+        x = self._get_time_axis()[i0:i1 + 1]
+        seg = self.data[i0:i1 + 1, :]
+        try:
+            f0 = float(self.pf_f0.text())
+        except Exception:
+            QtWidgets.QMessageBox.warning(self, "f0", "Invalid f0"); return
+
+        iv = self.pf_v.currentData()
+        ii = self.pf_i.currentData()
+        it = self.pf_torque.currentData()
+        is_ = self.pf_speed.currentData()
+        if None in (iv, ii, it, is_):
+            QtWidgets.QMessageBox.warning(self, "Signals",
+                "Select voltage, current, torque and speed signals.")
+            return
+        v = seg[:, iv]
+        i = seg[:, ii]
+        Tr = seg[:, it]
+        spd = seg[:, is_]
+
+        try:
+            poles = int(self.pf_poles.text())
+        except Exception:
+            poles = 4
+
+        pw = electrical_power(x, v, i, f0)
+        try:
+            spd_mean = float(np.mean(spd))
+        except Exception:
+            spd_mean = 0.0
+        mach = machine_analysis(x, v, i, Tr, spd_mean, f0, poles=poles)
+        tr_alt = torque_ripple(Tr, np.mean(Tr),
+                                method=self.tr_def.currentText())
+
+        info_txt = "t ∈ [%.6g, %.6g]  (%d samples)" % (
+            float(x[0]), float(x[-1]), len(x))
+        self.power_out.setRowCount(0)
+        rows = [
+            ("— Interval —",          info_txt, ""),
+            ("V rms (fund.)",         pw["V_rms"], "V"),
+            ("I rms (fund.)",         pw["I_rms"], "A"),
+            ("Apparent power S",      pw["S"], "VA"),
+            ("Active power P",        pw["P"], "W"),
+            ("Reactive power Q",      pw["Q"], "var"),
+            ("Power factor PF",       pw["PF"], "-"),
+            ("Phase φ (I-V)",         pw["phi_deg"], "deg"),
+            ("Instantaneous power mean", pw["p_inst_mean"], "W"),
+            ("Instantaneous power max",  pw["p_inst_max"], "W"),
+            ("Instantaneous power min",  pw["p_inst_min"], "W"),
+            ("Instantaneous power p-p",  pw["p_inst_pp"], "W"),
+            ("Torque avg",            mach["T_avg"], "Nm"),
+            ("Torque max",            mach["T_max"], "Nm"),
+            ("Torque min",            mach["T_min"], "Nm"),
+            ("Torque ripple (peak def.)",   mach["T_ripple_pct"], "%"),
+            ("Torque ripple (selected)",    tr_alt, "%"),
+            ("Speed (mean)",          mach["speed_rpm"], "rpm"),
+            ("Slip",                  mach["slip_pct"], "%"),
+            ("Mech power (T·ω)",      mach["P_mech"], "W"),
+            ("Efficiency (mech/elec)", mach["efficiency_pct"], "%"),
+        ]
+        self.power_out.setRowCount(len(rows))
+        for r, (k, val, u) in enumerate(rows):
+            self.power_out.setItem(r, 0, QtWidgets.QTableWidgetItem(k))
+            txt = "%.6g" % val if isinstance(val, (int, float)) else str(val)
+            self.power_out.setItem(r, 1, QtWidgets.QTableWidgetItem(txt))
+            self.power_out.setItem(r, 2, QtWidgets.QTableWidgetItem(u))
+        self.power_out.resizeColumnsToContents()
+
+    # -------------------------------------------------------------- MATH
+    def _tab_math(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        row1 = QtWidgets.QHBoxLayout()
+        row1.addWidget(QtWidgets.QLabel("Signal:"))
+        self.math_combo = QtWidgets.QComboBox()
+        for i, n in enumerate(self.names):
+            self.math_combo.addItem(n, i)
+        row1.addWidget(self.math_combo, 1)
+
+        self.math_second = QtWidgets.QComboBox()
+        self.math_second.addItem("-- second signal --", -1)
+        for i, n in enumerate(self.names):
+            self.math_second.addItem(n, i)
+        row1.addWidget(self.math_second, 1)
+
+        row1.addWidget(QtWidgets.QLabel("Action:"))
+        self.math_action = QtWidgets.QComboBox()
+        self.math_action.addItems([
+            "derivative", "integral", "moving average", "moving RMS",
+            "lowpass", "highpass", "bandpass", "bandstop",
+            "cross-correlation", "correlation", "poly fit (deg)",
+            "linear regression"])
+        row1.addWidget(self.math_action)
+        self.math_param = QtWidgets.QLineEdit("")
+        self.math_param.setPlaceholderText("n / fcut / deg")
+        self.math_param.setFixedWidth(110)
+        row1.addWidget(self.math_param)
+        self.math_family = QtWidgets.QComboBox()
+        self.math_family.addItems(["butterworth", "chebyshev1", "chebyshev2", "moving_average"])
+        row1.addWidget(self.math_family)
+        self.math_order = QtWidgets.QSpinBox(); self.math_order.setRange(1, 12)
+        self.math_order.setValue(4)
+        row1.addWidget(self.math_order)
+        btn = QtWidgets.QPushButton("Apply")
+        btn.clicked.connect(self._apply_math)
+        row1.addWidget(btn)
+        v.addLayout(row1)
+
+        self.math_fig = Figure(figsize=(6, 4), tight_layout=True)
+        self.math_canvas = FigureCanvas(self.math_fig)
+        self.math_toolbar = NavigationToolbar(self.math_canvas, w)
+        v.addWidget(self.math_toolbar)
+        v.addWidget(self.math_canvas, 1)
+
+        self.math_result = QtWidgets.QLabel("")
+        self.math_result.setWordWrap(True)
+        v.addWidget(self.math_result)
+        return w
+
+    def _apply_math(self):
+        idx = self.math_combo.currentData()
+        if idx is None:
+            return
+        x = self._get_time_axis()
+        y = self.data[:, idx]
+        action = self.math_action.currentText()
+        param = self.math_param.text().strip()
+        i0, i1 = self._resolve_interval()
+        if i1 <= i0:
+            QtWidgets.QMessageBox.warning(self, "Bad interval", "i1 <= i0")
+            return
+        xs = x[i0:i1 + 1]; ys = y[i0:i1 + 1]
+
+        dt = float(np.mean(np.diff(xs))) if len(xs) > 1 else 1.0
+        fs = 1.0 / dt if dt > 0 else 1.0
+
+        out_x, out_y = xs, ys
+        info = ""
+
+        try:
+            if action == "derivative":
+                out_y = derivative(xs, ys)
+            elif action == "integral":
+                out_y = integral(xs, ys)
+            elif action == "moving average":
+                n = int(param or "10")
+                out_y = moving_average(ys, n)
+            elif action == "moving RMS":
+                n = int(param or "10")
+                out_y = moving_rms(ys, n)
+            elif action in ("lowpass", "highpass", "bandpass", "bandstop"):
+                fcut = float(param or "100")
+                family = self.math_family.currentText()
+                order = self.math_order.value()
+                if action in ("bandpass", "bandstop"):
+                    band = [float(x) for x in param.replace(";", ",").split(",")]
+                    fcut = band[:2]
+                    kind = "bandpass" if action == "bandpass" else "bandstop"
+                else:
+                    kind = action
+                out_y = apply_filter(ys, fs, kind=kind, fcut=fcut,
+                                     order=order, family=family)
+            elif action == "cross-correlation":
+                idx2 = self.math_second.currentData()
+                if idx2 is None or idx2 < 0:
+                    raise ValueError("Pick a second signal for cross-correlation")
+                y2 = self.data[i0:i1 + 1, idx2]
+                c = cross_correlation(ys, y2)
+                lags = np.arange(-(len(ys) - 1), len(ys))
+                out_x, out_y = lags, c
+                tlag = lags[np.argmax(c)] * dt
+                info = "Peak lag = %.4g samples = %.4g s" % (lags[np.argmax(c)], tlag)
+            elif action == "correlation":
+                idx2 = self.math_second.currentData()
+                if idx2 is None or idx2 < 0:
+                    raise ValueError("Pick a second signal for correlation")
+                y2 = self.data[i0:i1 + 1, idx2]
+                r = correlation(ys, y2)
+                info = "Pearson r = %.6f" % r
+            elif action.startswith("poly fit") or action == "linear regression":
+                deg = 1
+                if action.startswith("poly"):
+                    deg = int(param or "3")
+                p = np.polyfit(xs, ys, deg)
+                out_y = np.polyval(p, xs)
+                info = "Coefficients: " + ", ".join("%.5g" % c for c in p)
+            else:
+                raise ValueError("Unknown action: " + action)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Math error", str(e)); return
+
+        self.math_fig.clear()
+        ax = self.math_fig.add_subplot(111)
+        ax.plot(xs, ys, lw=0.8, color="gray", label="raw")
+        ax.plot(out_x, out_y, lw=1.4, color="C0", label=action)
+        ax.set_xlabel("time" if self.time is not None else "sample")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+        ax.set_title(action + " of " + self.names[idx])
+        self.math_canvas.draw_idle()
+        self.math_result.setText(info)
+
+    # ----------------------------------------------------------- COMPARE
+    def _tab_compare(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        top = QtWidgets.QHBoxLayout()
+        load_btn = QtWidgets.QPushButton("Load second data set…")
+        load_btn.clicked.connect(self._load_second)
+        top.addWidget(load_btn)
+        top.addStretch(1)
+        v.addLayout(top)
+
+        mid = QtWidgets.QHBoxLayout()
+        mid.addWidget(QtWidgets.QLabel("A signal:"))
+        self.cmp_a = QtWidgets.QComboBox()
+        for i, n in enumerate(self.names):
+            self.cmp_a.addItem(n, i)
+        mid.addWidget(self.cmp_a, 1)
+        mid.addWidget(QtWidgets.QLabel("B signal:"))
+        self.cmp_b = QtWidgets.QComboBox()
+        # Populate cmp_b immediately if a second dataset was already supplied
+        if self.ds_b is not None:
+            for i, n in enumerate(self.ds_b["names"]):
+                self.cmp_b.addItem(n, i)
+        mid.addWidget(self.cmp_b, 1)
+        btn = QtWidgets.QPushButton("Compare")
+        btn.clicked.connect(self._do_compare)
+        mid.addWidget(btn)
+        v.addLayout(mid)
+
+        self.cmp_fig = Figure(figsize=(6, 4), tight_layout=True)
+        self.cmp_canvas = FigureCanvas(self.cmp_fig)
+        self.cmp_toolbar = NavigationToolbar(self.cmp_canvas, w)
+        v.addWidget(self.cmp_toolbar)
+        v.addWidget(self.cmp_canvas, 1)
+
+        self.cmp_result = QtWidgets.QTableWidget()
+        self.cmp_result.setColumnCount(2)
+        self.cmp_result.setHorizontalHeaderLabels(["Metric", "Value"])
+        self.cmp_result.setMaximumHeight(200)
+        v.addWidget(self.cmp_result)
+        return w
+
+    def _load_second(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select second circuit_output.dat", "",
+            "Elmer output (*.dat);;All files (*)")
+        if not path: return
+        try:
+            self.ds_b = load_elmer_circuit(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Load error", str(e)); return
+        self.cmp_b.blockSignals(True)
+        self.cmp_b.clear()
+        for i, n in enumerate(self.ds_b["names"]):
+            self.cmp_b.addItem(n, i)
+        self.cmp_b.blockSignals(False)
+        QtWidgets.QMessageBox.information(
+            self, "Loaded",
+            "Second data set: %s\n%d rows x %d signals" %
+            (self.ds_b.get("label", ""), *self.ds_b["data"].shape))
+
+    def _do_compare(self):
+        if self.ds_b is None:
+            QtWidgets.QMessageBox.information(
+                self, "No second dataset", "Load a second dataset first.")
+            return
+        ia = self.cmp_a.currentData()
+        ib = self.cmp_b.currentData()
+        if ia is None or ib is None:
+            QtWidgets.QMessageBox.information(
+                self, "No selection",
+                "Select signal A and signal B before comparing.")
+            return
+
+        A = self.data[:, ia]
+        B = self.ds_b["data"][:, ib]
+        m = compare(A, B)
+
+        tA = self.time if self.time is not None else np.arange(len(A))
+        tB = self.ds_b["time"] if self.ds_b["time"] is not None else np.arange(len(B))
+
+        self.cmp_fig.clear()
+        ax = self.cmp_fig.add_subplot(211)
+        ax.plot(tA, A, label="A: " + self.names[ia])
+        ax.plot(tB, B, label="B: " + self.ds_b["names"][ib])
+        ax.grid(True, alpha=0.3); ax.legend(fontsize=8)
+
+        ax2 = self.cmp_fig.add_subplot(212)
+        n = min(len(A), len(B))
+        ax2.plot(np.arange(n), A[:n] - B[:n])
+        ax2.set_title("A - B"); ax2.grid(True, alpha=0.3)
+        self.cmp_canvas.draw_idle()
+
+        rows = [
+            ("max |A-B|", "%.6g" % m["abs_max"]),
+            ("mean |A-B|", "%.6g" % m["abs_mean"]),
+            ("RMS(A-B)", "%.6g" % m["abs_rms"]),
+            ("max relative diff [%]", "%.6g" % m["rel_max_pct"]),
+            ("mean relative diff [%]", "%.6g" % m["rel_mean_pct"]),
+            ("correlation", "%.6g" % m["correlation"]),
+        ]
+        self.cmp_result.setRowCount(len(rows))
+        for r, (k, v) in enumerate(rows):
+            self.cmp_result.setItem(r, 0, QtWidgets.QTableWidgetItem(k))
+            self.cmp_result.setItem(r, 1, QtWidgets.QTableWidgetItem(v))
+        self.cmp_result.resizeColumnsToContents()
+
+    # ------------------------------------------------------------ EXPORT
+    def _tab_export(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+
+        v.addWidget(QtWidgets.QLabel("<b>Exports</b>"))
+
+        row = QtWidgets.QHBoxLayout()
+        b_csv = QtWidgets.QPushButton("Stats CSV")
+        b_csv.clicked.connect(self._export_stats_csv)
+        row.addWidget(b_csv)
+        b_png = QtWidgets.QPushButton("Current plot → PNG")
+        b_png.clicked.connect(lambda: self._save_fig(self.plot_fig, "PNG"))
+        row.addWidget(b_png)
+        b_svg = QtWidgets.QPushButton("Current plot → SVG")
+        b_svg.clicked.connect(lambda: self._save_fig(self.plot_fig, "SVG"))
+        row.addWidget(b_svg)
+        b_html = QtWidgets.QPushButton("HTML report")
+        b_html.clicked.connect(self._export_html_report)
+        row.addWidget(b_html)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        v.addWidget(QtWidgets.QLabel("<b>Processed data (CSV)</b>"))
+        row2 = QtWidgets.QHBoxLayout()
+        b_dc = QtWidgets.QPushButton("Export interval signals to CSV")
+        b_dc.clicked.connect(self._export_interval_csv)
+        row2.addWidget(b_dc)
+        row2.addStretch(1)
+        v.addLayout(row2)
+
+        self.log = QtWidgets.QTextEdit()
+        self.log.setReadOnly(True)
+        v.addWidget(self.log, 1)
+        return w
+
+    def _save_fig(self, fig, fmt):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save figure", "", "%s (*.%s)" % (fmt, fmt.lower()))
+        if not path: return
+        fig.savefig(path, dpi=150)
+        self.log.append("Saved %s" % path)
+
+    def _export_interval_csv(self):
+        i0, i1 = self._resolve_interval()
+        if i1 <= i0:
+            QtWidgets.QMessageBox.warning(self, "Bad interval", "i1<=i0"); return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save interval CSV", "", "CSV (*.csv)")
+        if not path: return
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["time"] + self.names)
+            x = self._get_time_axis()
+            for i in range(i0, i1 + 1):
+                row = [("%.10g" % x[i])] + \
+                      [("%.10g" % v) for v in self.data[i, :]]
+                w.writerow(row)
+        self.log.append("Saved interval CSV: " + path)
+
+    def _export_html_report(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save HTML report", "", "HTML (*.html)")
+        if not path: return
+
+        buf = io.StringIO()
+        buf.write("<html><head><meta charset='utf-8'>"
+                  "<style>body{font-family:sans-serif}"
+                  "table{border-collapse:collapse}"
+                  "th,td{border:1px solid #999;padding:4px 8px}"
+                  "th{background:#eee}</style></head><body>")
+        buf.write("<h1>Elmer Circuit Analysis Report</h1>")
+        buf.write("<p>Generated %s</p>" %
+                  datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+        if self.stats_table.rowCount() > 0:
+            buf.write("<h2>Statistics</h2>")
+            buf.write(self._table_html(self.stats_table))
+        if self.power_out.rowCount() > 0:
+            buf.write("<h2>Power / Machine</h2>")
+            buf.write(self._table_html(self.power_out))
+        if self.peak_table.rowCount() > 0:
+            buf.write("<h2>Top FFT peaks</h2>")
+            buf.write(self._table_html(self.peak_table))
+
+        buf.write("</body></html>")
+
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(buf.getvalue())
+        self.log.append("Saved HTML report: " + path)
+        QtWidgets.QMessageBox.information(self, "Done", "Report saved.")
+
+    @staticmethod
+    def _table_html(tbl):
+        rows = tbl.rowCount(); cols = tbl.columnCount()
+        h = ["<table>", "<tr>"]
+        for c in range(cols):
+            it = tbl.horizontalHeaderItem(c)
+            h.append("<th>%s</th>" % (it.text() if it else ""))
+        h.append("</tr>")
+        for r in range(rows):
+            h.append("<tr>")
+            for c in range(cols):
+                it = tbl.item(r, c)
+                h.append("<td>%s</td>" % (it.text() if it else ""))
+            h.append("</tr>")
+        h.append("</table>")
+        return "".join(h)
+
+
+# ============================================================================
+#  ENTRY POINT
+# ============================================================================
+def open_analyzer(path=None, second=None):
+    if path is None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            Gui.getMainWindow(), "Select circuit_output.dat", "",
+            "Elmer output (*.dat);;All files (*)")
+        if not path: return
+    try:
+        a = load_elmer_circuit(path)
+        b = load_elmer_circuit(second) if second else None
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        QtWidgets.QMessageBox.critical(Gui.getMainWindow(), "Load error", str(e))
+        return
+    dlg = ElmerCircuitDialog(a, b, Gui.getMainWindow())
+    dlg.exec()
+
+if __name__ == "__main__":
+    open_analyzer()

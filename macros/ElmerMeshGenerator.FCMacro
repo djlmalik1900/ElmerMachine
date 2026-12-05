@@ -1,0 +1,5045 @@
+# -*- coding: utf-8 -*-
+# ElmerMeshGenerator.FCMacro
+# FreeCAD + Gmsh + ElmerGrid       Version 4.10 (2D and 3D, heavy work in separate processes)
+# 4.10: periodic side planes (Advanced mesh tab): two boundaries get
+#      identical (rotated) surface meshes, for Conforming BC.
+# 4.9: overlapping boundaries (e.g. the end face of an uncut air region and
+#      the coil terminals on it): the smaller boundary gets the shared faces.
+#
+# The mesh is made from the ENTITIES of ElmerEntities.FCMacro:
+#     bodies      2D: faces        3D: solids (whole objects)
+#     boundaries  2D: edges        3D: faces
+# Only the named entities are written to mesh.names / entities.sif.
+#
+# MESH GROUPS (property 'MeshGroup' of the entities, default = the object)
+#   * one group  = one Gmsh run: gmsh im_<group>.geo -2|-3
+#                  ElmerGrid 14 2 im_<group>.msh [-2d] -autoclean -names
+#   * the groups are then united:
+#                  ElmerGrid 2 2 im_a -in im_b -unite -autoclean -names -out im
+#   * inside a group, if the entities come from SEVERAL objects (3D: separate
+#     solids), the shapes are fused with generalFuse so that the mesh is
+#     conformal where they touch, and FreeCAD tells which fragment belongs to
+#     which entity. A group made of ONE object (2D: a BooleanFragments)
+#     is exported as it is.
+#
+# The mesh size is global (minimum / maximum element size).
+# 'Check plan' shows which Gmsh volume / surface / curve every entity gets,
+# without meshing.
+
+import datetime
+import json
+import os
+import re
+import shutil
+from array import array
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+# Programs: set in the dialog ("Programs" box, saved between sessions);
+# these are only the defaults of the first start.
+_MESH_PREFS = App.ParamGet(
+    "User parameter:BaseApp/Preferences/Macros/ElmerMeshGenerator"
+)
+
+GMSH = _MESH_PREFS.GetString("GmshPath", "") or "/usr/bin/gmsh"
+ELMERGRID = (_MESH_PREFS.GetString("ElmerGridPath", "")
+             or "/opt/elmerfem-26.2.1/bin/ElmerGrid")
+
+DEFAULT_MESH_SIZE = 1.0
+DEFAULT_FUSE_TOLERANCE = 0.001           # mm
+
+# FreeCAD console program that fuses the solids in a separate process.
+# Empty = found automatically (bin folder of this FreeCAD, then the PATH).
+FREECADCMD = ""
+
+# Default mesh group of a body without its own 'MeshGroup': ONE group for
+# all bodies of the same dimension, so that touching solids (coil / air /
+# core) are fused in ONE Gmsh run and the mesh is conformal. Separate groups
+# are only united by ElmerGrid -unite, which does NOT merge the nodes of
+# shared faces: the bodies would be disconnected.
+DEFAULT_GROUP = {3: "Mesh3D"}      # 2D: one group (one mesh) per object
+
+TYPE_PROP = "ElmerEntityType"
+ROLE_PROP = "ElmerEntityRole"
+DIM_PROP = "ElmerEntityDim"
+GEOM_PROP = "Geometry"
+GROUP_PROP = "MeshGroup"
+SIG_PROP = "Signature"
+
+PREVIEW_GROUP = "ElmerMeshPreview"
+
+COLORS = [
+    (0.55, 0.75, 0.95), (0.95, 0.75, 0.45), (0.60, 0.85, 0.60),
+    (0.90, 0.60, 0.65), (0.75, 0.65, 0.90), (0.95, 0.90, 0.55),
+    (0.60, 0.85, 0.85), (0.85, 0.70, 0.55),
+]
+
+BOUNDARY_COLORS = [
+    (0.85, 0.10, 0.10), (0.10, 0.45, 0.85), (0.10, 0.65, 0.20),
+    (0.85, 0.45, 0.05), (0.60, 0.10, 0.70), (0.05, 0.60, 0.65),
+]
+
+# the preview of a 3D mesh draws the outer surface of every body: it is
+# skipped above this number of tetrahedra (memory / time)
+MAX_PREVIEW_TETS = 1000000
+
+# the preview stops adding triangles above this total (FreeCAD display)
+MAX_PREVIEW_FACETS = 1500000
+
+# MEMORY PROTECTION
+# Gmsh and ElmerGrid run with a memory limit (prlimit): when a mesh is too
+# big they stop with an error instead of filling the RAM and freezing /
+# rebooting the PC. Default = this fraction of the total RAM.
+DEFAULT_RAM_FRACTION = 0.6
+
+# ask for a confirmation above this estimated number of elements
+WARN_ELEMENTS = {3: 3000000, 2: 2000000}
+
+
+def total_ram_gb():
+    """Total RAM of the PC in GB (Linux), None if unknown."""
+
+    try:
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / 1024.0 ** 2
+    except Exception:
+        pass
+
+    return None
+
+ELEMENT_NAMES = {
+    101: "points", 202: "line elements", 203: "line elements (2nd order)",
+    303: "triangles", 306: "triangles (2nd order)", 404: "quadrilaterals",
+    408: "quadrilaterals (2nd order)", 504: "tetrahedra",
+    510: "tetrahedra (2nd order)", 605: "pyramids", 706: "prisms",
+    808: "hexahedra", 820: "hexahedra (2nd order)",
+}
+
+SOLID_TYPES = (504, 510, 605, 706, 808, 820)
+
+PHYSICAL_KEYWORD = {3: "Volume", 2: "Surface", 1: "Curve"}
+SHAPE_DIM = {"Solid": 3, "Face": 2, "Edge": 1}
+DIM_TEXT = {3: "3D", 2: "2D"}
+
+
+class PlanError(Exception):
+    """A problem of the entities / geometry that stops the meshing."""
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def sanitize(name):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", name.strip())
+
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def elem_kind(sub):
+    m = re.search(r"(Face|Edge|Vertex)(\d+)$", sub)
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def short_list(ids, n=8):
+
+    ids = sorted(ids)
+
+    text = ", ".join(str(i) for i in ids[:n])
+
+    return text + (" ... (%d)" % len(ids) if len(ids) > n else "")
+
+
+# ------------------------------------------------------------
+# ENTITIES -> MESH GROUPS
+# ------------------------------------------------------------
+
+def entity_role(o):
+
+    if ROLE_PROP in o.PropertiesList and getattr(o, ROLE_PROP):
+        return getattr(o, ROLE_PROP)
+
+    return "Body" if getattr(o, TYPE_PROP) == "Surface" else "Boundary"
+
+
+def entity_dim(o):
+
+    if DIM_PROP in o.PropertiesList and getattr(o, DIM_PROP):
+        return int(getattr(o, DIM_PROP))
+
+    return 2 if getattr(o, TYPE_PROP) == "Surface" else 1
+
+
+def collect_entities(doc):
+    """
+    The entities of the document as dicts, sorted by natural name.
+    Returns (entities, warnings).
+    """
+
+    entities = []
+    warnings = []
+
+    for o in doc.Objects:
+
+        if TYPE_PROP not in o.PropertiesList:
+            continue
+
+        link = getattr(o, GEOM_PROP, None)
+
+        if not link or link[0] is None:
+            warnings.append(
+                "Entity '%s' has no geometry (deleted object?): skipped."
+                % o.Label
+            )
+            continue
+
+        entities.append({
+            "obj": o,
+            "index": len(entities),          # creation order
+            "name": sanitize(o.Label),
+            "role": entity_role(o),
+            "dim": entity_dim(o),
+            "base": link[0],
+            "subs": [s for s in link[1] if s],
+            "size": float(getattr(o, SIZE_PROP, 0.0) or 0.0),
+            "group_raw": (
+                getattr(o, GROUP_PROP, "") if GROUP_PROP in o.PropertiesList
+                else ""
+            ).strip(),
+        })
+
+    entities.sort(key=lambda e: natural_key(e["name"]))
+
+    return entities, warnings
+
+
+def assign_groups(entities):
+    """
+    Mesh group of every entity: its own MeshGroup, else the object. A
+    boundary without group takes the group of the body of the same object.
+    Returns warnings.
+    """
+
+    warnings = []
+
+    body_group = {}
+
+    for e in entities:
+
+        if e["role"] == "Body":
+
+            e["group"] = e["group_raw"] or DEFAULT_GROUP.get(
+                e["dim"], e["base"].Name)
+
+            prev = body_group.setdefault(e["base"].Name, e["group"])
+
+            if prev != e["group"] and not e["group_raw"]:
+                body_group[e["base"].Name] = prev
+
+    for e in entities:
+
+        if e["role"] != "Body":
+
+            e["group"] = (
+                e["group_raw"]
+                or body_group.get(e["base"].Name)
+                or e["base"].Name
+            )
+
+    # one object with bodies of different groups: a boundary without a
+    # group is ambiguous
+    by_base = {}
+
+    for e in entities:
+
+        if e["role"] == "Body":
+            by_base.setdefault(e["base"].Name, set()).add(e["group"])
+
+    for base, groups in by_base.items():
+
+        if len(groups) > 1:
+            warnings.append(
+                "Object %s has bodies in several mesh groups (%s): its "
+                "boundaries without a group use '%s'."
+                % (base, ", ".join(sorted(groups)), body_group[base])
+            )
+
+    return warnings
+
+
+# ------------------------------------------------------------
+# SLIDING INTERFACES: split the mesh groups at shared boundary faces
+# ------------------------------------------------------------
+
+def components(nodes, edges):
+    """Connected components of a graph. nodes: list, edges: set of frozensets."""
+
+    parent = {n: n for n in nodes}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for ed in edges:
+        a, b = tuple(ed)
+        if a in parent and b in parent:
+            parent[find(a)] = find(b)
+
+    out = {}
+    for n in nodes:
+        out.setdefault(find(n), []).append(n)
+
+    return sorted(out.values(), key=lambda c: natural_key(c[0]))
+
+
+def sliding_pairs(entities, rel=1e-3):
+    """
+    Pairs of objects whose boundary entities cover the same face (3D) or
+    edge (2D), same center and size: a sliding interface (mortar) between
+    them. Returns a set of frozenset({base name, base name}).
+    """
+
+    items = []
+
+    for e in entities:
+
+        if e["role"] == "Boundary" and e["dim"] in (1, 2):
+
+            for s in e["subs"]:
+
+                try:
+                    sig = one_signature(e["base"], s)
+                except Exception:
+                    continue
+
+                sig["dim"] = e["dim"]
+
+                items.append((e["base"].Name, sig))
+
+    pairs = set()
+
+    items.sort(key=lambda it: it[1]["size"])
+
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+
+            (bi, si), (bj, sj) = items[i], items[j]
+
+            size = max(si["size"], sj["size"])
+
+            if size <= 0 or sj["size"] - si["size"] > rel * size:
+                break           # sorted by size: no later item can match
+
+            if bi == bj or si["dim"] != sj["dim"]:
+                continue
+
+            d = sum((a - b) ** 2 for a, b in zip(si["c"], sj["c"])) ** 0.5
+
+            if d <= rel * size ** 0.5 + 1e-9:
+                pairs.add(frozenset((bi, bj)))
+
+    return pairs
+
+
+def touching(a, b, tol):
+    """
+    Do two objects touch? Cheap tests only (low memory):
+      1. bounding boxes (enlarged by tol) must overlap
+      2. a vertex of one lies on / in the other (point classification)
+      3. exact distance only for small shapes (it is very heavy on big ones)
+    """
+
+    try:
+
+        sa, sb = a.Shape, b.Shape
+
+        ba = sa.BoundBox
+        ba.enlarge(max(tol, 1e-6))
+
+        if not ba.intersect(sb.BoundBox):
+            return False
+
+        t = max(tol, 1e-6)
+
+        for s1, s2 in ((sa, sb), (sb, sa)):
+
+            box = s2.BoundBox
+            box.enlarge(t)
+
+            for v in s1.Vertexes[:5000]:
+
+                p = v.Point
+
+                if not box.isInside(p):
+                    continue
+
+                for so in s2.Solids:
+                    if so.isInside(p, t, True):
+                        return True
+
+        if len(sa.Faces) + len(sb.Faces) <= 200:
+            return sa.distToShape(sb)[0] <= tol
+
+        return False
+
+    except Exception:
+        return True
+
+
+def split_sliding(entities, tol=1e-4):
+    """
+    A sliding interface needs separate nodes on its two sides, so the two
+    bodies cannot be in one fused mesh group. For every group containing
+    both sides of a sliding pair, the group is cut at the pair: the
+    objects that still touch each other stay together, the others go to
+    a new group <group>_1, <group>_2 ... Entities are modified in place.
+    Returns log lines.
+    """
+
+    log = []
+
+    pairs = sliding_pairs(entities)
+
+    if not pairs:
+        return log
+
+    by_group = {}
+
+    for e in entities:
+        if e["role"] == "Body":
+            by_group.setdefault(e["group"], {})[e["base"].Name] = e["base"]
+
+    for gname, bases in sorted(by_group.items(), key=lambda kv: natural_key(kv[0])):
+
+        cut = {p for p in pairs if p <= set(bases)}
+
+        if not cut:
+            continue
+
+        names = sorted(bases, key=natural_key)
+
+        edges = set()
+
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+
+                ed = frozenset((names[i], names[j]))
+
+                if ed not in cut and touching(bases[names[i]],
+                                              bases[names[j]], tol):
+                    edges.add(ed)
+
+        comps = components(names, edges)
+
+        if len(comps) < 2:
+            log.append(
+                "WARNING: sliding interface %s in group '%s', but the two "
+                "sides are still connected through other bodies: the group "
+                "cannot be split. Set the mesh groups by hand "
+                "(ElmerEntities -> Set mesh group)." % (
+                    ", ".join("/".join(sorted(p)) for p in cut), gname))
+            continue
+
+        target = {}
+
+        for k, comp in enumerate(comps, 1):
+            for n in comp:
+                target[n] = "%s_%d" % (gname, k)
+
+        for e in entities:
+            if e["group"] == gname and e["base"].Name in target:
+                e["group"] = target[e["base"].Name]
+
+        log.append(
+            "Sliding interface found (%s): group '%s' split into %s." % (
+                ", ".join("/".join(sorted(p)) for p in cut), gname,
+                "; ".join("%s = %s" % ("%s_%d" % (gname, k), ", ".join(c))
+                          for k, c in enumerate(comps, 1))))
+
+    return log
+
+
+def build_groups(entities):
+    """
+    {group: {"bodies": [...], "boundaries": [...], "dim": 2|3,
+             "mode": "direct"|"fuse"}}   (raises PlanError)
+    """
+
+    groups = {}
+
+    for e in entities:
+
+        g = groups.setdefault(
+            e["group"], {"bodies": [], "boundaries": []}
+        )
+
+        (g["bodies"] if e["role"] == "Body" else g["boundaries"]).append(e)
+
+    errors = []
+
+    for name, g in groups.items():
+
+        if not g["bodies"]:
+            errors.append(
+                "Group '%s' has boundaries but no body: %s. Give the "
+                "boundaries the group of their body." % (
+                    name, ", ".join(b["name"] for b in g["boundaries"][:5]))
+            )
+            continue
+
+        g["dim"] = max(b["dim"] for b in g["bodies"])
+
+        for b in g["bodies"]:
+            if b["dim"] != g["dim"]:
+                errors.append(
+                    "Group '%s' mixes bodies of different dimension "
+                    "(%s is %dD, others %dD)." % (
+                        name, b["name"], b["dim"], g["dim"])
+                )
+
+        for b in g["boundaries"]:
+            if b["dim"] != g["dim"] - 1:
+                errors.append(
+                    "Boundary '%s' of group '%s' is a %s, but the bodies "
+                    "are %dD: boundaries must be %s." % (
+                        b["name"], name,
+                        {1: "curve", 2: "face"}.get(b["dim"], "?"),
+                        g["dim"],
+                        "edges" if g["dim"] == 2 else "faces")
+                )
+
+        bases = {e["base"].Name for e in g["bodies"] + g["boundaries"]}
+
+        g["mode"] = "direct" if len(bases) == 1 else "fuse"
+
+    if errors:
+        raise PlanError("\n".join(errors))
+
+    return groups
+
+
+# ------------------------------------------------------------
+# GEOMETRY CHECK (signature stored by ElmerEntities)
+# ------------------------------------------------------------
+
+def one_signature(base, sub):
+
+    shape = base.Shape.getElement(sub) if sub else base.Shape
+
+    c = shape.CenterOfMass
+
+    if not sub:
+        size = shape.Volume if shape.Solids else shape.Area
+    elif sub.startswith("Face"):
+        size = shape.Area
+    else:
+        size = shape.Length
+
+    return {"sub": sub, "c": [c.x, c.y, c.z], "size": float(size)}
+
+
+def entity_problems(entities):
+    """Entities whose geometry is broken or changed since their creation."""
+
+    problems = []
+
+    for e in entities:
+
+        o = e["obj"]
+
+        try:
+
+            for s in (e["subs"] or [""]):
+                e["base"].Shape.getElement(s) if s else e["base"].Shape
+
+        except Exception:
+
+            problems.append(
+                "%s: a face / edge does not exist any more (the geometry "
+                "was changed): Check geometry / Re-attach in the Entities "
+                "macro." % e["name"]
+            )
+
+            continue
+
+        try:
+            old = {d["sub"]: d for d in json.loads(
+                getattr(o, SIG_PROP, "") or "[]")} \
+                if SIG_PROP in o.PropertiesList else {}
+        except Exception:
+            old = {}
+
+        for s in (e["subs"] or [""]):
+
+            if s not in old:
+                continue
+
+            new = one_signature(e["base"], s)
+
+            d = sum((a - b) ** 2 for a, b in zip(new["c"], old[s]["c"])) \
+                ** 0.5
+
+            dsize = abs(new["size"] - old[s]["size"]) \
+                / max(old[s]["size"], 1e-12)
+
+            if d > 1e-6 or dsize > 1e-6:
+
+                problems.append(
+                    "%s: %s changed since the entity was made (Check "
+                    "geometry in the Entities macro)."
+                    % (e["name"], s or "the object")
+                )
+
+                break
+
+    return problems
+
+
+# ------------------------------------------------------------
+# PLAN: which Gmsh volume / surface / curve is an entity?
+# ------------------------------------------------------------
+
+def ids_from_subs(subs):
+    """{dim: set(ids)} from face / edge names."""
+
+    out = {}
+
+    for s in subs:
+
+        kind, index = elem_kind(s)
+
+        out.setdefault(2 if kind == "Face" else 1, set()).add(index)
+
+    return out
+
+
+def plan_direct(group):
+    """One object: it is exported as it is, FreeCAD index = Gmsh tag."""
+
+    base = (group["bodies"] + group["boundaries"])[0]["base"]
+
+    shape = base.Shape
+
+    tags = {}
+
+    for e in group["bodies"] + group["boundaries"]:
+
+        if e["role"] == "Body" and not e["subs"]:
+
+            n = len(shape.Solids) if e["dim"] == 3 else len(shape.Faces)
+
+            tags[e["name"]] = {e["dim"]: set(range(1, n + 1))}
+
+        else:
+
+            tags[e["name"]] = ids_from_subs(e["subs"])
+
+    return {
+        "mode": "direct", "shape": shape, "brep": None, "tags": tags,
+        "notes": ["one object (%s): exported as it is" % base.Label],
+        "items": describe_items(shape, tags),
+        "amount": shape.Volume if group["dim"] == 3 else shape.Area,
+    }
+
+
+# ------------------------------------------------------------
+# PLAN WORKER
+# ------------------------------------------------------------
+#
+# The fusion of the solids (generalFuse) can need a LOT of memory. It is
+# NOT done inside FreeCAD: the shapes are written to BREP files and a
+# separate 'freecadcmd' process (with the RAM limit) fuses them and writes
+# the result + the entity tags. If it runs out of memory only this process
+# stops, FreeCAD and the PC stay alive.
+
+WORKER_SOURCE = r'''
+import json
+import os
+import sys
+import traceback
+
+import Part
+
+
+class PlanError(Exception):
+    pass
+
+
+SHAPE_DIM = {"Solid": 3, "Face": 2, "Edge": 1}
+
+
+PROGRESS = os.environ.get("ELMER_PLAN_PROGRESS")
+
+
+def say(text):
+    """Prints, and writes the step to the progress file at once (fsync),
+    so that the last step is known if OpenCASCADE crashes."""
+
+    sys.stdout.write(str(text) + "\n")
+    sys.stdout.flush()
+
+    if PROGRESS:
+        try:
+            with open(PROGRESS, "a") as f:
+                f.write(str(text) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            pass
+
+
+def surface_kinds(shape):
+    kinds = {}
+    for f in shape.Faces:
+        try:
+            k = f.Surface.__class__.__name__
+        except Exception:
+            k = "?"
+        kinds[k] = kinds.get(k, 0) + 1
+    return kinds
+
+
+def diagnose(job):
+    """
+    Finds the solids that make the fusion crash or blow up: checks every
+    solid, then fuses the touching PAIRS one by one. Each step is written
+    to the progress file BEFORE it starts: after a crash its last line
+    names the guilty pair.
+    """
+
+    import time
+
+    tolerance = job["tolerance"]
+    solids = []
+
+    for e in job["bodies"]:
+        lst = items_of(e["brep"], 3)
+        for k, s in enumerate(lst, start=1):
+            label = e["name"] if len(lst) == 1 else "%s[solid %d]" % (
+                e["name"], k)
+            solids.append((label, s))
+
+    report = []
+    bad = []
+
+    say("DIAGNOSIS: %d solids, tolerance %g" % (len(solids), tolerance))
+
+    for label, s in solids:
+        say("CHECK %s" % label)
+        try:
+            valid = s.isValid()
+        except Exception:
+            valid = False
+        kinds = surface_kinds(s)
+        free = sum(n for k, n in kinds.items()
+                   if k in ("BSplineSurface", "BezierSurface",
+                            "SurfaceOfExtrusion", "SurfaceOfRevolution",
+                            "OffsetSurface"))
+        line = "%-32s %5d faces (%d free-form), volume %.6g%s" % (
+            label, len(s.Faces), free, s.Volume,
+            "" if valid else "   <-- INVALID SOLID")
+        say("   " + line)
+        report.append(line)
+        if not valid:
+            bad.append(label)
+
+    n = len(solids)
+    slow = []
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, sa = solids[i]
+            b, sb = solids[j]
+            box = sa.BoundBox
+            box.enlarge(max(tolerance, 1e-6) * 10.0)
+            if not box.intersect(sb.BoundBox):
+                continue
+            say("PAIR %s + %s" % (a, b))
+            t0 = time.time()
+            sa.generalFuse([sb], tolerance)
+            dt = time.time() - t0
+            say("   ok, %.1f s" % dt)
+            if dt > 20.0:
+                slow.append("%s + %s (%.0f s)" % (a, b, dt))
+
+    if slow:
+        report.append("SLOW pairs (probably near-coincident faces): "
+                      + "; ".join(slow))
+
+    report.append("All touching pairs fuse one by one without crash.")
+
+    return report, bad
+
+
+def items_of(path, dim):
+    shape = Part.read(path)
+    return list(shape.Solids if dim == 3 else
+                shape.Faces if dim == 2 else shape.Edges)
+
+
+def index_table(result):
+    table = {}
+    for dim, items in ((3, result.Solids), (2, result.Faces),
+                       (1, result.Edges)):
+        for i, s in enumerate(items, start=1):
+            table.setdefault((dim, s.hashCode()), []).append((i, s))
+    return table
+
+
+def find_index(table, frag):
+    dim = SHAPE_DIM.get(frag.ShapeType)
+    if dim is None:
+        return None
+    for i, s in table.get((dim, frag.hashCode()), []):
+        if s.isSame(frag):
+            return dim, i
+    return None
+
+
+def match_by_geometry(result, shape, dim, tol=1e-3):
+    items = {3: result.Solids, 2: result.Faces, 1: result.Edges}[dim]
+    c0 = shape.CenterOfMass
+    size0 = {3: "Volume", 2: "Area", 1: "Length"}[dim]
+    s0 = getattr(shape, size0)
+    found = []
+    for i, s in enumerate(items, start=1):
+        c = s.CenterOfMass
+        d = ((c.x - c0.x) ** 2 + (c.y - c0.y) ** 2 + (c.z - c0.z) ** 2) ** 0.5
+        if d < tol and abs(getattr(s, size0) - s0) <= 1e-3 * max(s0, 1e-12):
+            found.append(i)
+    return found
+
+
+def sample_points(f, n=3):
+    """A few points INSIDE a face (centers of mesh triangles, put back on
+    its surface)."""
+    pts_out = []
+    try:
+        pts, tris = f.tessellate(0.05 * f.BoundBox.DiagonalLength + 1e-6)
+        step = max(1, len(tris) // n)
+        for t in tris[::step][:n]:
+            a, b, c = (pts[k] for k in t)
+            p = (a + b + c) * (1.0 / 3.0)
+            try:
+                u, v = f.Surface.parameter(p)
+                p = f.Surface.value(u, v)
+            except Exception:
+                pass
+            pts_out.append(p)
+    except Exception:
+        pass
+    if not pts_out:
+        pts_out.append(f.CenterOfMass)
+    return pts_out
+
+
+def faces_lying_on(result, face, tol):
+    """
+    Faces of the fused shape that are pieces of 'face'. The bounding box
+    test is only a coarse filter (OpenCASCADE boxes include the shape
+    tolerances, which generalFuse can increase); the real test is: sample
+    points inside the piece lie on 'face'.
+    """
+    size = max(face.BoundBox.DiagonalLength, 1e-9)
+    near = max(10.0 * tol, 1e-4 * size, 1e-6)
+    box = face.BoundBox
+    box.enlarge(near)
+    area = face.Area
+    ids = []
+    for i, f in enumerate(result.Faces, start=1):
+        if not box.intersect(f.BoundBox):
+            continue
+        if f.Area > area * 1.001 + near * near:
+            continue
+        ok = True
+        for p in sample_points(f):
+            if face.distToShape(Part.Vertex(p))[0] > near:
+                ok = False
+                break
+        if ok:
+            ids.append(i)
+    return ids
+
+
+def match_face_by_geometry(result, face):
+    """Fallback: the faces of the fused shape with the same center and
+    area (relative tolerance)."""
+    size = max(face.BoundBox.DiagonalLength, 1e-9)
+    c0 = face.CenterOfMass
+    a0 = face.Area
+    ids = []
+    for i, f in enumerate(result.Faces, start=1):
+        if abs(f.Area - a0) > 1e-3 * a0:
+            continue
+        if (f.CenterOfMass - c0).Length <= 1e-3 * size:
+            ids.append(i)
+    return ids
+
+
+def describe_lost_face(result, face, k):
+    """Why a boundary face found nothing: where it is, how far the bodies."""
+    c = face.CenterOfMass
+    try:
+        d = result.distToShape(Part.Vertex(c))[0]
+        dist = "%.6g mm" % d
+    except Exception:
+        dist = "?"
+    try:
+        kind = face.Surface.__class__.__name__
+    except Exception:
+        kind = "?"
+    return ("face %d (%s, area %.6g, center %.4f %.4f %.4f): the nearest "
+            "body of this group is %s away" % (
+                k, kind, face.Area, c.x, c.y, c.z, dist))
+
+
+def resolve_overlaps(tags, args, owner_names, dim, notes):
+    """
+    Bodies that OVERLAP (e.g. coils inside an air region that was not cut):
+    generalFuse gives the overlap region to both. It is given to the
+    SMALLER body only (the coil inside the air stays coil, the air keeps
+    the rest). So the air does not need to be cut by the coils first.
+    """
+
+    size = {}
+    for k, name in enumerate(owner_names):
+        if name is None:
+            continue
+        a = args[k]
+        size[name] = size.get(name, 0.0) + (a.Volume if dim == 3 else a.Area)
+
+    claims = {}
+    for name in size:
+        for i in tags.get(name, {}).get(dim, ()):
+            claims.setdefault(i, []).append(name)
+
+    lost = {}
+    for i, names in claims.items():
+        if len(names) < 2:
+            continue
+        keep = min(names, key=lambda n: size[n])
+        for n in names:
+            if n != keep:
+                tags[n][dim].discard(i)
+                lost.setdefault(n, set()).add(keep)
+
+    for n, winners in sorted(lost.items()):
+        notes.append("Overlap: %s overlaps %s; the overlap belongs to %s "
+                     "(the smaller body)." % (
+                         n, ", ".join(sorted(winners)),
+                         ", ".join(sorted(winners))))
+
+
+def fuse_solids(job):
+    """3D: only the solids are fused; boundary faces found by geometry."""
+
+    tolerance = job["tolerance"]
+    args, owners = [], []
+
+    for e in job["bodies"]:
+        for it in items_of(e["brep"], 3):
+            args.append(it)
+            owners.append(e["name"])
+
+    if len(args) < 2:
+        raise PlanError("Nothing to fuse in the group.")
+
+    say("Fusing %d solids (tolerance %g) ..." % (len(args), tolerance))
+
+    result, mapping = args[0].generalFuse(args[1:], tolerance)
+
+    if len(mapping) == len(args) - 1:
+        mapping = [[]] + list(mapping)
+
+    say("Fused: %d solids, %d faces." % (len(result.Solids),
+                                         len(result.Faces)))
+
+    table = index_table(result)
+    tags, notes = {}, []
+    fallback = 0
+
+    for k, name in enumerate(owners):
+        entry = tags.setdefault(name, {})
+        ids = set()
+        for frag in mapping[k]:
+            hit = find_index(table, frag)
+            if hit is not None and hit[0] == 3:
+                ids.add(hit[1])
+        if not ids:
+            ids = set(match_by_geometry(result, args[k], 3))
+            fallback += 1
+        entry.setdefault(3, set()).update(ids)
+
+    table = None
+    mapping = None
+
+    resolve_overlaps(tags, args, owners, 3, notes)
+
+    tol = max(tolerance, 1e-6)
+    bnd_area = {}
+
+    for e in job["boundaries"]:
+        say("Finding the faces of boundary %s ..." % e["name"])
+        entry = tags.setdefault(e["name"], {})
+        ids = set()
+        faces = items_of(e["brep"], 2)
+        bnd_area[e["name"]] = sum(f.Area for f in faces)
+        if not faces:
+            notes.append("PROBLEM %s: the boundary has no face (no faces "
+                         "selected in the entity?)" % e["name"])
+        for k, face in enumerate(faces, start=1):
+            found = faces_lying_on(result, face, tol)
+            if not found:
+                found = match_face_by_geometry(result, face)
+                if found:
+                    notes.append("%s: face %d matched by center and area."
+                                 % (e["name"], k))
+            if not found:
+                notes.append("PROBLEM %s: %s. Is the body this face belongs "
+                             "to in the same mesh group?"
+                             % (e["name"], describe_lost_face(result, face, k)))
+            ids.update(found)
+        if ids:
+            entry.setdefault(2, set()).update(ids)
+
+    # One face carries one name only. Boundaries that OVERLAP (e.g. the
+    # whole end face of an air cylinder that was not cut, and the coil
+    # terminals lying on it): the face goes to the SMALLER boundary (the
+    # coil terminal), the larger one keeps the rest. Two boundaries of the
+    # same size on the same faces (the two sides of an interface meshed in
+    # one group) cannot be decided: that is still an error.
+    claims = {}
+    for e in job["boundaries"]:
+        for i in tags.get(e["name"], {}).get(2, ()):
+            claims.setdefault(i, []).append(e["name"])
+
+    clashes = []
+    lost = {}
+    for i, names in claims.items():
+        if len(names) < 2:
+            continue
+        names = sorted(names, key=lambda n: bnd_area.get(n, 0.0))
+        small, second = names[0], names[1]
+        if bnd_area.get(second, 0.0) <= bnd_area.get(small, 0.0) * 1.01:
+            pair = tuple(sorted((small, second)))
+            if pair not in clashes:
+                clashes.append(pair)
+            continue
+        for n in names[1:]:
+            tags[n][2].discard(i)
+            lost.setdefault(n, {}).setdefault(small, 0)
+            lost[n][small] += 1
+
+    for big, winners in sorted(lost.items()):
+        notes.append("Overlap: %s covers %s; %s (the smaller boundary)." % (
+            big, ", ".join(sorted(winners)),
+            ", ".join("%d face(s) given to %s" % (n, w)
+                      for w, n in sorted(winners.items()))))
+
+    if clashes:
+        raise PlanError(
+            "These boundaries are the SAME faces once the bodies are meshed "
+            "together (an interface between two bodies of this group): %s. "
+            "Remove one of each pair, or put the two sides in different mesh "
+            "groups (e.g. stator / rotor with a sliding interface)."
+            % "; ".join("%s = %s" % p for p in clashes)
+        )
+
+    if fallback:
+        notes.append("%d solid(s) matched by geometry." % fallback)
+
+    notes.append(
+        "%d solids fused (tolerance %g; boundary faces found by geometry): "
+        "%d solids, %d faces in the result"
+        % (len(args), tolerance, len(result.Solids), len(result.Faces)))
+
+    return result, tags, notes
+
+
+def fuse_2d(job):
+    """2D: faces of the bodies and edges of the boundaries are fused."""
+
+    tolerance = job["tolerance"]
+    args, owners = [], []
+
+    for e in job["bodies"] + job["boundaries"]:
+        for it in items_of(e["brep"], e["dim"]):
+            args.append(it)
+            owners.append((e["name"], e["dim"]))
+
+    if len(args) < 2:
+        raise PlanError("Nothing to fuse in the group.")
+
+    say("Fusing %d shapes (tolerance %g) ..." % (len(args), tolerance))
+
+    result, mapping = args[0].generalFuse(args[1:], tolerance)
+
+    if len(mapping) == len(args) - 1:
+        mapping = [[]] + list(mapping)
+
+    if len(mapping) != len(args):
+        raise PlanError("generalFuse returned %d fragment lists for %d "
+                        "shapes." % (len(mapping), len(args)))
+
+    table = index_table(result)
+    tags, notes = {}, []
+    fallback = 0
+
+    for k, (name, dim) in enumerate(owners):
+        entry = tags.setdefault(name, {})
+        ids = set()
+        for frag in mapping[k]:
+            hit = find_index(table, frag)
+            if hit is not None:
+                entry.setdefault(hit[0], set()).add(hit[1])
+                ids.add(hit[1])
+        if not ids:
+            for i in match_by_geometry(result, args[k], dim):
+                entry.setdefault(dim, set()).add(i)
+                ids.add(i)
+            fallback += 1
+
+    body_names = set(e["name"] for e in job["bodies"])
+    resolve_overlaps(
+        tags, args,
+        [n if (n in body_names and d == 2) else None for n, d in owners],
+        2, notes)
+
+    if fallback:
+        notes.append("%d shape(s) had no fragment from generalFuse: matched "
+                     "by geometry (center and size)." % fallback)
+
+    notes.append("%d objects fused (tolerance %g): %d solids, %d faces in "
+                 "the result" % (job["n_objects"], tolerance,
+                                 len(result.Solids), len(result.Faces)))
+
+    return result, tags, notes
+
+
+def describe(result, tags):
+    """size, center and bounding box of every solid / face used by an
+    entity. 'result' must have NO triangulation (a copy): the boxes are then
+    computed from the geometry, exactly like Gmsh does."""
+
+    items = {"3": {}, "2": {}}
+    for t in tags.values():
+        for dim, lst, key in ((3, result.Solids, "Volume"),
+                              (2, result.Faces, "Area")):
+            for i in t.get(dim, ()):
+                s = lst[i - 1]
+                c = s.CenterOfMass
+                b = s.BoundBox
+                items[str(dim)][str(i)] = [
+                    getattr(s, key), c.x, c.y, c.z,
+                    b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax]
+    return items
+
+
+def main():
+
+    with open(os.environ["ELMER_PLAN_JOB"], "r") as f:
+        job = json.load(f)
+
+    if job.get("mode") == "diagnose":
+        try:
+            report, bad = diagnose(job)
+            out = {"diagnosis": report, "invalid": bad}
+        except Exception:
+            out = {"error": "diagnosis failed:\n" + traceback.format_exc()}
+        with open(job["result_json"], "w") as f:
+            json.dump(out, f)
+        say("Diagnosis finished.")
+        return
+
+    try:
+        fuse = fuse_solids if job["dim"] == 3 else fuse_2d
+        result, tags, notes = fuse(job)
+        # copy WITHOUT the triangulations made while searching the faces:
+        # same solids / faces in the same order, geometric bounding boxes
+        result = result.copy()
+        result.exportBrep(job["result_brep"])
+        out = {
+            "tags": {n: {str(d): sorted(ids) for d, ids in t.items()}
+                     for n, t in tags.items()},
+            "notes": notes,
+            "items": describe(result, tags),
+            "amount": result.Volume if job["dim"] == 3 else result.Area,
+        }
+    except PlanError as e:
+        out = {"error": str(e)}
+    except Exception:
+        out = {"error": "plan worker failed:\n" + traceback.format_exc()}
+
+    with open(job["result_json"], "w") as f:
+        json.dump(out, f)
+
+    say("Plan worker finished.")
+
+
+main()
+os._exit(0)
+'''
+
+
+def find_freecadcmd():
+    """Path of the FreeCAD console program (same installation first)."""
+
+    if FREECADCMD:
+        return FREECADCMD if os.path.isfile(FREECADCMD) else None
+
+    names = ("freecadcmd", "FreeCADCmd", "freecadcmd.exe", "FreeCADCmd.exe")
+
+    try:
+        home = App.getHomePath()
+        for n in names:
+            p = os.path.join(home, "bin", n)
+            if os.path.isfile(p):
+                return p
+    except Exception:
+        pass
+
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+
+    return None
+
+
+def describe_items(shape, tags):
+    """{dim: {index: (size, (x, y, z))}} of the solids / faces used."""
+
+    items = {3: {}, 2: {}}
+
+    shape = shape.copy()        # no display triangulation: geometric boxes
+
+    for t in tags.values():
+        for dim, lst, key in ((3, shape.Solids, "Volume"),
+                              (2, shape.Faces, "Area")):
+            for i in t.get(dim, ()):
+                if 1 <= i <= len(lst):
+                    s = lst[i - 1]
+                    c = s.CenterOfMass
+                    b = s.BoundBox
+                    items[dim][i] = (getattr(s, key), (c.x, c.y, c.z),
+                                     (b.XMin, b.YMin, b.ZMin,
+                                      b.XMax, b.YMax, b.ZMax))
+
+    return items
+
+
+def check_missing(group, plan):
+    """Raises PlanError when an entity gets no geometry."""
+
+    missing = []
+
+    for e in group["bodies"] + group["boundaries"]:
+
+        t = plan["tags"].get(e["name"], {})
+
+        if not any(t.get(d) for d in t):
+            missing.append(e["name"])
+
+    if missing:
+        raise PlanError(
+            "These entities found no geometry in the mesh shape: %s"
+            % ", ".join(missing)
+        )
+
+
+def physical_lines(entities, plan, tag):
+    """Gmsh 'Physical' lines of the entities of a group. Returns (lines, tag)."""
+
+    lines = []
+
+    for e in entities:
+
+        for dim, ids in sorted(plan["tags"][e["name"]].items(), reverse=True):
+
+            if not ids:
+                continue
+
+            lines.append(
+                'Physical %s("%s", %d) = {%s};' % (
+                    PHYSICAL_KEYWORD[dim], e["name"], tag,
+                    ", ".join(str(i) for i in sorted(ids)))
+            )
+
+            tag += 1
+
+    return lines, tag
+
+
+GEO_TEMPLATE = r'''
+SetFactory("OpenCASCADE");
+
+Geometry.OCCFixDegenerated = FIX;
+Geometry.OCCFixSmallEdges = FIX;
+Geometry.OCCFixSmallFaces = FIX;
+
+Mesh.MshFileVersion = 2.2;
+Mesh.Binary = 0;
+Mesh.SaveAll = 0;
+
+Mesh.Algorithm = 6;
+
+Mesh.MeshSizeMin = MESH_MIN;
+Mesh.MeshSizeMax = MESH_MAX;
+
+// geometry exported by FreeCAD
+
+v() = ShapeFromFile("BREP_PATH");
+
+// named entities of FreeCAD
+
+PHYSICAL_GROUPS
+
+// local element sizes (optional)
+
+SIZE_FIELDS
+
+Mesh MESH_DIM;
+'''
+
+
+SIZE_PROP = "ElmerMeshSize"
+
+
+# ------------------------------------------------------------
+# PERIODIC SIDE PLANES (3D)
+# ------------------------------------------------------------
+#
+# A pair of boundaries (slave, master) gets IDENTICAL surface meshes: the
+# mesh of the master is rotated onto the slave (Gmsh 'Periodic Surface').
+# Every node of the slave then has a node of the master at the rotated
+# position: exact coupling with 'Conforming BC' (and also an exact
+# Galerkin / level projector). The faces of the two boundaries are paired
+# automatically (rotated center + same area); the sign of the angle is
+# found automatically. Faces without a partner (e.g. end windings that do
+# not repeat from one pole to the next) are reported and left free.
+
+PERIODIC_PROP = "ElmerPeriodic"
+PERIODIC_AXES = {"Z": (0.0, 0.0, 1.0), "X": (1.0, 0.0, 0.0),
+                 "Y": (0.0, 1.0, 0.0)}
+
+
+def rotation_matrix(axis, deg):
+    """3x3 rotation about an axis through the origin (Rodrigues)."""
+
+    import math
+
+    x, y, z = axis
+    n = (x * x + y * y + z * z) ** 0.5
+    x, y, z = x / n, y / n, z / n
+    t = math.radians(deg)
+    c, s = math.cos(t), math.sin(t)
+    C = 1.0 - c
+
+    return [[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+            [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+            [z * x * C - y * s, z * y * C + x * s, c + z * z * C]]
+
+
+def rotate_point(R, p):
+    return tuple(sum(R[i][k] * p[k] for k in range(3)) for i in range(3))
+
+
+def affine_text(R):
+    """16 numbers of the 4x4 Gmsh 'Affine' transformation (row by row)."""
+
+    rows = [list(R[i]) + [0.0] for i in range(3)] + [[0.0, 0.0, 0.0, 1.0]]
+
+    return ", ".join("%.15g" % (0.0 if abs(v) < 1e-15 else v)
+                     for r in rows for v in r)
+
+
+def pair_periodic_faces(info, slave_ids, master_ids, axis, angle, tol):
+    """
+    info: {face index: (area, (x, y, z) center)}. Every master face is
+    rotated by +angle and -angle; the sign that pairs more faces is kept.
+    Returns (pairs [(slave, master)], angle used, free slaves, free masters).
+    """
+
+    best = None
+
+    for a in (angle, -angle):
+
+        R = rotation_matrix(axis, a)
+        free = set(slave_ids)
+        pairs = []
+
+        for m in sorted(master_ids):
+
+            am, cm = info[m]
+            rc = rotate_point(R, cm)
+            lim = tol + 1e-3 * am ** 0.5
+            cand = []
+
+            for s in free:
+                As, cs = info[s]
+                if abs(As - am) > 1e-3 * max(am, 1e-300):
+                    continue
+                d = sum((cs[k] - rc[k]) ** 2 for k in range(3)) ** 0.5
+                if d <= lim:
+                    cand.append((d, s))
+
+            if cand:
+                s = min(cand)[1]
+                pairs.append((s, m))
+                free.discard(s)
+
+        if best is None or len(pairs) > len(best[0]):
+            best = (pairs, a)
+
+    pairs, a = best
+
+    return (pairs, a,
+            sorted(set(slave_ids) - {s for s, _m in pairs}),
+            sorted(set(master_ids) - {m for _s, m in pairs}))
+
+
+def periodic_node_check(elmer_dir, slave, master, axis, angle):
+    """
+    Checks the Elmer mesh: every node of boundary 'slave' must have a node
+    of boundary 'master' at the rotated position. Returns a text line.
+    """
+
+    ids = {}
+
+    with open(os.path.join(elmer_dir, "mesh.names"), "r") as f:
+        section = None
+        for line in f:
+            s = line.strip()
+            if s.startswith("!"):
+                section = "body" if "bod" in s.lower() else "boundary"
+                continue
+            m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+            if m and section == "boundary":
+                ids[m.group(1)] = int(m.group(2))
+
+    if slave not in ids or master not in ids:
+        return "   periodic check %s <- %s: boundary not in mesh.names" % (
+            slave, master)
+
+    want = {ids[slave]: set(), ids[master]: set()}
+
+    with open(os.path.join(elmer_dir, "mesh.boundary"), "r") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 6 and int(p[1]) in want:
+                want[int(p[1])].update(int(x) for x in p[5:])
+
+    ns, nm = want[ids[slave]], want[ids[master]]
+    needed = ns | nm
+    xyz = {}
+
+    with open(os.path.join(elmer_dir, "mesh.nodes"), "r") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 5 and int(p[0]) in needed:
+                xyz[int(p[0])] = (float(p[2]), float(p[3]), float(p[4]))
+
+    if not ns or not nm:
+        return "   periodic check %s <- %s: a boundary has no nodes" % (
+            slave, master)
+
+    pts = list(xyz.values())
+    size = max(max(p[k] for p in pts) - min(p[k] for p in pts)
+               for k in range(3))
+    h = max(1e-6 * size, 1e-12)
+
+    grid = {}
+    for n in ns:
+        x = xyz[n]
+        grid.setdefault(tuple(int(round(v / h)) for v in x), []).append(x)
+
+    R = rotation_matrix(axis, angle)
+    hit = 0
+
+    for n in nm:
+        q = rotate_point(R, xyz[n])
+        key = tuple(int(round(v / h)) for v in q)
+        ok = False
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for x in grid.get((key[0] + dx, key[1] + dy,
+                                       key[2] + dz), ()):
+                        if max(abs(x[k] - q[k]) for k in range(3)) <= 2 * h:
+                            ok = True
+                            break
+                    if ok:
+                        break
+                if ok:
+                    break
+        hit += ok
+
+    status = "OK" if hit == len(nm) == len(ns) else "NOT periodic"
+
+    return ("   periodic check %s <- %s: %d slave nodes, %d master nodes, "
+            "%d master nodes land on a slave node after rotation -> %s"
+            % (slave, master, len(ns), len(nm), hit, status))
+
+FIELD_LIST = {1: "CurvesList", 2: "SurfacesList", 3: "VolumesList"}
+
+
+def size_field_lines(entities, tags):
+    """
+    Gmsh background field lines for the entities that have a local size.
+    tags: {entity name: {dim: gmsh ids}}. Returns (lines, smallest, largest).
+    """
+
+    lines = []
+    restricts = []
+    sizes = []
+    n = 0
+
+    for e in entities:
+
+        size = e.get("size", 0.0)
+
+        if size <= 0:
+            continue
+
+        for dim, ids in sorted(tags.get(e["name"], {}).items()):
+
+            if not ids:
+                continue
+
+            n += 2
+            sizes.append(size)
+            restricts.append(n)
+
+            lines.append("// %s: %.12g" % (e["name"], size))
+            lines.append("Field[%d] = Constant;" % (n - 1))
+            lines.append("Field[%d].VIn = %.12g;" % (n - 1, size))
+            lines.append("Field[%d].VOut = %.12g;" % (n - 1, size))
+            lines.append("Field[%d] = Restrict;" % n)
+            lines.append("Field[%d].InField = %d;" % (n, n - 1))
+            lines.append("Field[%d].%s = {%s};" % (
+                n, FIELD_LIST[dim], ", ".join(str(i) for i in sorted(ids))))
+
+    if not restricts:
+        return [], None, None
+
+    lines.append("Field[%d] = Min;" % (n + 1))
+    lines.append("Field[%d].FieldsList = {%s};" % (
+        n + 1, ", ".join(str(r) for r in restricts)))
+    lines.append("Background Field = %d;" % (n + 1))
+
+    return lines, min(sizes), max(sizes)
+
+
+def geo_script(brep_path, mesh_min, mesh_max, dim, fix, lines, size_lines=None):
+
+    script = GEO_TEMPLATE
+
+    script = script.replace("BREP_PATH", brep_path)
+    script = script.replace("MESH_MIN", "%.12g" % mesh_min)
+    script = script.replace("MESH_MAX", "%.12g" % mesh_max)
+    script = script.replace("MESH_DIM", str(dim))
+    script = script.replace("FIX", "1" if fix else "0")
+
+    # replaced last: the names are never touched by the other replaces
+    script = script.replace("SIZE_FIELDS", "\n".join(size_lines or []))
+
+    return script.replace("PHYSICAL_GROUPS", "\n".join(lines))
+
+
+def check_physical_groups(msh_path, expected):
+    """
+    Number of elements of every named group of a Gmsh 2.2 ASCII file.
+    expected: [names]. Returns (counts {name: n}, missing names).
+    """
+
+    names = {}
+    counts = {}
+
+    section = None
+
+    with open(msh_path, "r") as f:
+
+        for line in f:
+
+            s = line.strip()
+
+            if s.startswith("$"):
+
+                section = None if s.startswith("$End") else s
+                continue
+
+            if section == "$PhysicalNames":
+
+                m = re.match(r'^(\d+)\s+(\d+)\s+"(.*)"$', s)
+
+                if m:
+                    names[int(m.group(2))] = m.group(3)
+
+            elif section == "$Elements":
+
+                p = s.split()
+
+                if len(p) >= 5:
+                    tag = int(p[3])
+                    counts[tag] = counts.get(tag, 0) + 1
+
+    by_name = {}
+
+    for tag, name in names.items():
+        by_name[name] = by_name.get(name, 0) + counts.get(tag, 0)
+
+    missing = [n for n in expected if by_name.get(n, 0) == 0]
+
+    return by_name, missing
+
+
+# ------------------------------------------------------------
+# THE ELMER MESH THAT WAS MADE
+# ------------------------------------------------------------
+
+def read_mesh_header(elmer_dir):
+    """
+    mesh.header of an Elmer mesh:
+        {"nodes", "elements", "boundary", "types": {type: count}}
+    """
+
+    with open(os.path.join(elmer_dir, "mesh.header"), "r") as f:
+        lines = [l.split() for l in f.read().splitlines() if l.strip()]
+
+    header = {
+        "nodes": int(lines[0][0]),
+        "elements": int(lines[0][1]),
+        "boundary": int(lines[0][2]),
+        "types": {},
+    }
+
+    for p in lines[2:]:
+
+        if len(p) >= 2:
+            header["types"][int(p[0])] = int(p[1])
+
+    return header
+
+
+def mesh_dimension(header):
+    """3 if the mesh has solid elements, 2 if it has only faces / lines."""
+
+    if any(t in header["types"] for t in SOLID_TYPES):
+        return 3
+
+    if any(t in header["types"] for t in (303, 306, 404, 408)):
+        return 2
+
+    return 1
+
+
+def describe_mesh(header):
+    """One line that says what mesh it is."""
+
+    dim = mesh_dimension(header)
+
+    bulk_types = SOLID_TYPES if dim == 3 else (303, 306, 404, 408)
+
+    def text(types):
+        return ", ".join(
+            "%d %s" % (n, ELEMENT_NAMES.get(t, "elements of type %d" % t))
+            for t, n in sorted(types.items(), reverse=True)
+        )
+
+    bulk = {t: n for t, n in header["types"].items() if t in bulk_types}
+    edge = {t: n for t, n in header["types"].items() if t not in bulk_types}
+
+    return (
+        "%dD MESH:  %d nodes,  %d bulk elements (%s),  %d boundary elements "
+        "(%s)" % (
+            dim, header["nodes"], header["elements"], text(bulk) or "-",
+            header["boundary"], text(edge) or "-")
+    )
+
+
+def mesh_connectivity(elmer_dir):
+    """
+    Connected pieces of the bulk mesh (elements linked by shared nodes).
+    Returns (number of pieces, {body: piece}). A conformal mesh of touching
+    bodies is ONE piece. Uses a compact integer array (4 bytes / node).
+    """
+
+    n_nodes = read_mesh_header(elmer_dir)["nodes"]
+
+    parent = array("i", range(n_nodes + 1))
+
+    def find(x):
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    first_node = {}
+
+    with open(os.path.join(elmer_dir, "mesh.elements"), "r") as f:
+
+        for line in f:
+
+            p = line.split()
+
+            if len(p) < 4:
+                continue
+
+            body = int(p[1])
+
+            n0 = int(p[3])
+
+            first_node.setdefault(body, n0)
+
+            r0 = find(n0)
+
+            for x in p[4:]:
+                r = find(int(x))
+                if r != r0:
+                    parent[r] = r0
+
+    pieces = {}
+    body_piece = {}
+
+    for body, n0 in first_node.items():
+        root = find(n0)
+        body_piece[body] = pieces.setdefault(root, len(pieces) + 1)
+
+    return len(pieces), body_piece
+
+
+# ------------------------------------------------------------
+# 3D: NAMED GROUPS BY GEOMETRY (not by entity numbers)
+# ------------------------------------------------------------
+#
+# The numbers of the faces / solids in FreeCAD (Face7, Solid2 ...) are not
+# always the tags Gmsh gives to the same surfaces / volumes. In 3D, Gmsh
+# therefore puts ALL surfaces and ALL volumes in two temporary groups; after
+# meshing, every Gmsh surface / volume is matched to the FreeCAD face /
+# solid with the same center and area / volume, and the .msh is rewritten
+# with the entity names.
+
+ALL_GROUP = {3: ("__all_volumes", 899999), 2: ("__all_surfaces", 899998)}
+GMSH_ELEMENT = {3: 4, 2: 2}            # tetrahedron, triangle
+
+
+def _measure(points, dim):
+    """(size, centroid) of a triangle (area) or a tetrahedron (volume)."""
+
+    a = points[0]
+    u = [points[1][k] - a[k] for k in range(3)]
+    v = [points[2][k] - a[k] for k in range(3)]
+
+    if dim == 2:
+        c = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+             u[0] * v[1] - u[1] * v[0])
+        size = 0.5 * (c[0] ** 2 + c[1] ** 2 + c[2] ** 2) ** 0.5
+    else:
+        w = [points[3][k] - a[k] for k in range(3)]
+        size = abs(u[0] * (v[1] * w[2] - v[2] * w[1])
+                   - u[1] * (v[0] * w[2] - v[2] * w[0])
+                   + u[2] * (v[0] * w[1] - v[1] * w[0])) / 6.0
+
+    n = len(points)
+    cen = tuple(sum(p[k] for p in points) / n for k in range(3))
+
+    return size, cen
+
+
+def _scan_msh2(path):
+    """
+    First pass over a Gmsh 2.2 ASCII file, WITHOUT keeping the elements in
+    memory. Returns (format line, physical names,
+    {dim: {gmsh tag: (size, centroid)}}, {(dim, gmsh tag): n elements}).
+    The node coordinates are kept in compact arrays (24 bytes / node).
+    """
+
+    fmt = "2.2 0 8"
+    names = []
+    acc = {3: {}, 2: {}}
+    count = {}
+
+    xs = ys = zs = None
+    n_nodes = 0
+    extra = {}              # nodes whose id is not 1..N
+
+    def point(i):
+        if 1 <= i <= n_nodes:
+            return (xs[i - 1], ys[i - 1], zs[i - 1])
+        return extra[i]
+
+    elem_dim = {GMSH_ELEMENT[3]: 3, GMSH_ELEMENT[2]: 2}
+    all_tag = {3: ALL_GROUP[3][1], 2: ALL_GROUP[2][1]}
+
+    section = None
+    first = False
+    seen_nodes = seen_elements = False
+
+    with open(path, "r") as f:
+
+        for line in f:
+
+            s = line.strip()
+
+            if s.startswith("$"):
+                section = None if s.startswith("$End") else s[1:]
+                first = True
+                continue
+
+            if not s:
+                continue
+
+            if section == "MeshFormat":
+                fmt = s
+
+            elif section == "PhysicalNames":
+                if first:
+                    first = False
+                    continue
+                m = re.match(r'^(\d+)\s+(\d+)\s+"(.*)"$', s)
+                if m:
+                    names.append((int(m.group(1)), int(m.group(2)),
+                                  m.group(3)))
+
+            elif section == "Nodes":
+                seen_nodes = True
+                if first:
+                    first = False
+                    n_nodes = int(s)
+                    xs = array("d", bytes(8 * n_nodes))
+                    ys = array("d", bytes(8 * n_nodes))
+                    zs = array("d", bytes(8 * n_nodes))
+                    continue
+                p = s.split()
+                i = int(p[0])
+                x, y, z = float(p[1]), float(p[2]), float(p[3])
+                if 1 <= i <= n_nodes:
+                    xs[i - 1] = x
+                    ys[i - 1] = y
+                    zs[i - 1] = z
+                else:
+                    extra[i] = (x, y, z)
+
+            elif section == "Elements":
+                seen_elements = True
+                if first:
+                    first = False
+                    continue
+                p = s.split()
+                dim = elem_dim.get(int(p[1]))
+                if dim is None:
+                    continue
+                ntags = int(p[2])
+                if ntags < 2 or int(p[3]) != all_tag[dim]:
+                    continue
+                g = int(p[4])
+                key = (dim, g)
+                count[key] = count.get(key, 0) + 1
+                pts = [point(int(n)) for n in p[3 + ntags:]]
+                size, cen = _measure(pts, dim)
+                a = acc[dim].get(g)
+                if a is None:
+                    a = acc[dim][g] = [0.0, 0.0, 0.0, 0.0]
+                a[0] += size
+                a[1] += size * cen[0]
+                a[2] += size * cen[1]
+                a[3] += size * cen[2]
+
+    if not seen_nodes or not seen_elements:
+        raise RuntimeError("not a Gmsh 2.2 ASCII mesh")
+
+    measured = {
+        dim: {
+            g: (s[0], tuple(s[k + 1] / max(s[0], 1e-300) for k in range(3)))
+            for g, s in acc[dim].items()
+        } for dim in acc
+    }
+
+    return fmt, names, measured, count
+
+
+def _rewrite_msh2(path, fmt, new_names, mapping, n_kept):
+    """
+    Second pass: writes the new file line by line (nodes copied, elements
+    renumbered with their new physical tag). Nothing big kept in memory.
+    """
+
+    elem_dim = {GMSH_ELEMENT[3]: 3, GMSH_ELEMENT[2]: 2}
+    all_tag = {3: ALL_GROUP[3][1], 2: ALL_GROUP[2][1]}
+
+    tmp = path + ".tmp"
+
+    with open(path, "r") as src, open(tmp, "w") as out:
+
+        out.write("$MeshFormat\n%s\n$EndMeshFormat\n" % fmt)
+
+        out.write("$PhysicalNames\n%d\n" % len(new_names))
+        for d, t, n in new_names:
+            out.write('%d %d "%s"\n' % (d, t, n))
+        out.write("$EndPhysicalNames\n")
+
+        section = None
+        first = False
+        k = 0
+
+        for line in src:
+
+            s = line.strip()
+
+            if s.startswith("$"):
+
+                if s.startswith("$End"):
+                    if section == "Nodes":
+                        out.write("$EndNodes\n")
+                    elif section == "Elements":
+                        out.write("$EndElements\n")
+                    section = None
+                else:
+                    section = s[1:]
+                    first = True
+                    if section == "Nodes":
+                        out.write("$Nodes\n")
+                    elif section == "Elements":
+                        out.write("$Elements\n%d\n" % n_kept)
+                continue
+
+            if section == "Nodes":
+                out.write(line)
+
+            elif section == "Elements":
+                if first:
+                    first = False
+                    continue
+                p = s.split()
+                if len(p) < 5:
+                    continue
+                dim = elem_dim.get(int(p[1]))
+                if dim is None or int(p[2]) < 2 or int(p[3]) != all_tag[dim]:
+                    continue
+                tag = mapping.get((dim, int(p[4])))
+                if tag is None:
+                    continue        # surface / volume without a name
+                k += 1
+                p[0] = str(k)
+                p[3] = str(tag)
+                out.write(" ".join(p) + "\n")
+
+    if k != n_kept:
+        os.remove(tmp)
+        raise RuntimeError(
+            "Rewriting the mesh: %d elements written, %d expected."
+            % (k, n_kept))
+
+    os.replace(tmp, path)
+
+
+def read_gmsh_bboxes(path):
+    """{dim: {gmsh tag: (xmin, ymin, zmin, xmax, ymax, zmax)}} written by
+    the Printf loop of the mesh .geo (empty if the file is missing)."""
+
+    out = {3: {}, 2: {}}
+
+    if not path or not os.path.isfile(path):
+        return out
+
+    with open(path, "r") as f:
+        for line in f:
+            p = line.split()
+            if len(p) == 8 and p[0] in ("2", "3"):
+                try:
+                    out[int(p[0])][int(float(p[1]))] = tuple(
+                        float(x) for x in p[2:8])
+                except ValueError:
+                    pass
+
+    return out
+
+
+def remap_named_groups(msh_path, plan, entities, entity_tags,
+                       bb_path=None, fuse_tol=0.0):
+    """
+    Rewrites msh_path: the elements of every Gmsh surface / volume get the
+    physical tag of the entity it belongs to. Every FreeCAD face / solid is
+    matched with a Gmsh surface / volume:
+      1. by BOUNDING BOX (exact, written by Gmsh from the same BREP),
+      2. ties: by center and size measured on the mesh,
+      3. no box available: by center and size only (old method).
+    entity_tags: {name: (dim, tag)}. The file is read twice line by line.
+    Returns log lines; raises RuntimeError if an entity finds no match.
+    """
+
+    fmt, names, measured_all, count = _scan_msh2(msh_path)
+
+    gbb_all = read_gmsh_bboxes(bb_path)
+
+    # tolerance of the box comparison: relative to the whole model
+    allb = list(gbb_all[3].values()) + list(gbb_all[2].values())
+
+    if allb:
+        diag = max(
+            sum((max(b[k + 3] for b in allb) - min(b[k] for b in allb)) ** 2
+                for k in range(3)) ** 0.5, 1e-9)
+    else:
+        diag = 1.0
+
+    bb_tol = max(1e-5 * diag, 10.0 * fuse_tol, 1e-6)
+
+    log = []
+    mapping = {}            # (dim, gmsh elementary tag) -> physical tag
+    problems = []
+    no_elems = []
+    n_box = n_tie = n_old = 0
+
+    for dim in (3, 2):
+
+        measured = measured_all[dim]
+        gbb = gbb_all[dim]
+        kind = "surface" if dim == 2 else "volume"
+        fc = "Face" if dim == 2 else "Solid"
+
+        used = set()
+
+        for ent in entities:
+
+            name = ent["name"]
+
+            if name not in entity_tags or entity_tags[name][0] != dim:
+                continue
+
+            tag = entity_tags[name][1]
+
+            ids = plan["tags"].get(name, {}).get(dim, set())
+
+            found = []
+
+            for i in sorted(ids):
+
+                info = plan["items"][dim].get(i)
+
+                if info is None:
+                    problems.append("%s: no size / center for %s%d" % (
+                        name, fc, i))
+                    continue
+
+                size, c = info[0], info[1]
+                bb = info[2] if len(info) > 2 else None
+                scale = max(size, 1e-300) ** (0.5 if dim == 2 else 1.0 / 3.0)
+
+                def score(g):
+                    if g not in measured:
+                        return 1e300
+                    gs, gc = measured[g]
+                    ds = abs(gs - size) / max(size, 1e-300)
+                    dc = sum((gc[k] - c[k]) ** 2 for k in range(3)) ** 0.5
+                    return ds + dc / max(scale, 1e-300)
+
+                best = None
+
+                # 1. bounding box
+                if bb is not None and gbb:
+
+                    cand = []
+
+                    for g, gb in gbb.items():
+                        if g in used:
+                            continue
+                        d = max(abs(a - b) for a, b in zip(bb, gb))
+                        if d <= bb_tol:
+                            cand.append((d, g))
+
+                    if len(cand) == 1:
+                        best = cand[0][1]
+                        n_box += 1
+                    elif cand:
+                        cand.sort(key=lambda dg: (score(dg[1]), dg[0]))
+                        best = cand[0][1]
+                        n_tie += 1
+
+                # 2. center and size only
+                if best is None:
+
+                    sbest = None
+
+                    for g, (gs, gc) in measured.items():
+
+                        if g in used:
+                            continue
+
+                        ds = abs(gs - size) / max(size, 1e-300)
+                        dc = sum((gc[k] - c[k]) ** 2
+                                 for k in range(3)) ** 0.5
+
+                        if ds > 0.05 or dc > 0.05 * scale + 1e-9:
+                            continue
+
+                        sc = ds + dc / max(scale, 1e-300)
+
+                        if sbest is None or sc < sbest[0]:
+                            sbest = (sc, g)
+
+                    if sbest is not None:
+                        best = sbest[1]
+                        n_old += 1
+
+                if best is None:
+
+                    detail = ""
+
+                    if bb is not None and gbb:
+                        near = sorted(
+                            (max(abs(a - b) for a, b in zip(bb, gb)), g)
+                            for g, gb in gbb.items())[:2]
+                        detail = "; closest Gmsh %ss by box: %s" % (
+                            kind, ", ".join("%d (%.3g mm off%s)" % (
+                                g, d, ", already used" if g in used else "")
+                                for d, g in near))
+
+                    problems.append(
+                        "%s: FreeCAD %s%d (%s %.6g, center %.4f %.4f %.4f) "
+                        "has no Gmsh %s%s" % (
+                            name, fc, i, "area" if dim == 2 else "volume",
+                            size, c[0], c[1], c[2], kind, detail))
+                    continue
+
+                used.add(best)
+                mapping[(dim, best)] = tag
+                found.append(best)
+
+                if best not in measured:
+                    no_elems.append("%s: Gmsh %s %d" % (name, kind, best))
+
+            log.append("   %-14s -> Gmsh %s %s" % (
+                name, "Surface" if dim == 2 else "Volume",
+                short_list(found)))
+
+    log.append("   (matched: %d by box, %d by box + center, %d by center "
+               "and size only)" % (n_box, n_tie, n_old))
+
+    if no_elems:
+        log.append("   WARNING: these named pieces got NO mesh elements "
+                   "(too small for the element size?): %s"
+                   % short_list(no_elems, 6))
+
+    if problems:
+        raise RuntimeError(
+            "Matching the named entities with the Gmsh geometry failed:\n"
+            + "\n".join(problems)
+        )
+
+    n_kept = sum(count.get(key, 0) for key in mapping)
+
+    new_names = [(d, t, n) for d, t, n in names
+                 if t not in (ALL_GROUP[2][1], ALL_GROUP[3][1])]
+
+    for name, (dim, tag) in entity_tags.items():
+        new_names.append((dim, tag, name))
+
+    _rewrite_msh2(msh_path, fmt, new_names, mapping, n_kept)
+
+    return log
+
+
+def boundary_report(elmer_dir):
+    """
+    For every boundary of the Elmer mesh: number of faces and the bodies
+    on its two sides. Returns a list of text lines.
+    """
+
+    body_of = {}
+
+    with open(os.path.join(elmer_dir, "mesh.elements"), "r") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 2:
+                body_of[int(p[0])] = int(p[1])
+
+    bodies, bnames = {}, {}
+
+    names_file = os.path.join(elmer_dir, "mesh.names")
+
+    if os.path.isfile(names_file):
+
+        section = None
+
+        with open(names_file, "r") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("!"):
+                    section = "body" if "bod" in s.lower() else "boundary"
+                    continue
+                m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+                if m:
+                    (bodies if section == "body" else bnames)[
+                        int(m.group(2))] = m.group(1)
+
+    sides = {}
+
+    with open(os.path.join(elmer_dir, "mesh.boundary"), "r") as f:
+        for line in f:
+            p = line.split()
+            if len(p) < 5:
+                continue
+            tag = int(p[1])
+            pair = tuple(sorted(
+                bodies.get(body_of.get(int(e), 0), "-") if int(e) > 0 else "-"
+                for e in (p[2], p[3])
+            ))
+            sides.setdefault(tag, {})
+            sides[tag][pair] = sides[tag].get(pair, 0) + 1
+
+    lines = []
+
+    for tag in sorted(sides):
+        parts = ", ".join(
+            "%d faces %s" % (n, (pair[1] if pair[0] == "-" else
+                                 "%s|%s" % pair) + (" (outer)" if "-" in pair else ""))
+            for pair, n in sorted(sides[tag].items(), key=lambda kv: -kv[1])
+        )
+        lines.append("   %-14s (%d): %s" % (bnames.get(tag, "?"), tag, parts))
+
+    return lines
+
+
+def add_tet_faces(open_faces, a, b, c, d):
+    """
+    Outer surface of a set of tetrahedra, built one tetrahedron at a time:
+    a face seen twice is inside the body and is removed at once, so only
+    the open faces are kept in memory.
+    """
+
+    for tri in ((a, b, c), (a, b, d), (a, c, d), (b, c, d)):
+
+        key = tuple(sorted(tri))
+
+        if key in open_faces:
+            del open_faces[key]
+        else:
+            open_faces[key] = None
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+def scrolled(widget):
+    """A page in a scroll area: the window can be made small (laptops,
+    Windows) and the buttons below it stay reachable."""
+
+    area = QtWidgets.QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.NoFrame)
+    area.setWidget(widget)
+
+    return area
+
+
+def fit_window(dialog, width, height, min_width=560, min_height=420):
+    """Resizable window that never starts larger than the screen."""
+
+    dialog.setMinimumSize(min_width, min_height)
+
+    try:
+        avail = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        width = min(width, int(avail.width() * 0.95))
+        height = min(height, int(avail.height() * 0.90))
+    except Exception:
+        pass
+
+    dialog.resize(width, height)
+
+
+class ElmerMeshGenerator(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Mesh Generator")
+        fit_window(self, 820, 760)
+
+        self.groups = {}
+        self.entities = []
+        self.proc = None
+        self.cancelled = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Mesh Generator  (2D and 3D)")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        # programs (Gmsh / ElmerGrid)
+
+        prog_box = QtWidgets.QGroupBox("Programs")
+        prog_grid = QtWidgets.QGridLayout(prog_box)
+
+        self.gmsh_edit = QtWidgets.QLineEdit(GMSH)
+        self.grid_edit = QtWidgets.QLineEdit(ELMERGRID)
+
+        for row, (text, edit, key) in enumerate((
+            ("Gmsh:", self.gmsh_edit, "gmsh"),
+            ("ElmerGrid:", self.grid_edit, "grid"),
+        )):
+
+            browse = QtWidgets.QPushButton("Browse")
+            browse.clicked.connect(
+                lambda _=False, e=edit: self.browse_program(e)
+            )
+
+            edit.editingFinished.connect(self.programs_changed)
+
+            prog_grid.addWidget(QtWidgets.QLabel(text), row, 0)
+            prog_grid.addWidget(edit, row, 1)
+            prog_grid.addWidget(browse, row, 2)
+
+        prog_grid.setColumnStretch(1, 1)
+
+        # (shown in the 'Programs' tab)
+
+        # what the entities will give / what was made
+        self.kind_label = QtWidgets.QLabel("")
+        self.kind_label.setStyleSheet("font-weight:bold;")
+        layout.addWidget(self.kind_label)
+
+        # mesh groups
+
+        box = QtWidgets.QGroupBox(
+            "Mesh groups (from the entities; each group = one Gmsh mesh)"
+        )
+        blay = QtWidgets.QVBoxLayout(box)
+
+        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Mesh", "Group", "Dim", "Bodies", "Boundaries", "Method"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers
+        )
+        self.table.setMinimumHeight(120)
+        self.table.setMaximumHeight(200)
+        self.table.itemChanged.connect(lambda _i: self.update_kind_label())
+
+        blay.addWidget(self.table)
+
+        hint = QtWidgets.QLabel(
+            "Method: 'one object' = exported as it is (2D: a "
+            "BooleanFragments). 'fuse' = several objects (3D: separate "
+            "solids) are fused so that the mesh is conformal. Change the "
+            "mesh group of an entity in the Entities macro."
+        )
+        hint.setWordWrap(True)
+        blay.addWidget(hint)
+
+        refresh = QtWidgets.QPushButton("Refresh entities / groups")
+        refresh.clicked.connect(self.refresh_groups)
+        blay.addWidget(refresh)
+
+        # two tabs: Mesh / Advanced mesh
+
+        self.tabs = QtWidgets.QTabWidget()
+        layout.addWidget(self.tabs, 1)      # the tabs take the extra space
+
+        main_tab = QtWidgets.QWidget()
+        main_lay = QtWidgets.QVBoxLayout(main_tab)
+        main_lay.setContentsMargins(4, 4, 4, 4)
+        main_lay.addWidget(box)
+
+        adv_tab = QtWidgets.QWidget()
+        adv_lay = QtWidgets.QVBoxLayout(adv_tab)
+        adv_lay.setContentsMargins(4, 4, 4, 4)
+
+        prog_tab = QtWidgets.QWidget()
+        prog_lay = QtWidgets.QVBoxLayout(prog_tab)
+        prog_lay.addWidget(prog_box)
+        prog_lay.addStretch(1)
+
+        self.tabs.addTab(scrolled(main_tab), "Mesh")
+        self.tabs.addTab(scrolled(adv_tab), "Advanced mesh")
+        self.tabs.addTab(scrolled(prog_tab), "Programs")
+
+        # local element sizes
+
+        size_box = QtWidgets.QGroupBox(
+            "Local element size per entity (optional)")
+        slay = QtWidgets.QVBoxLayout(size_box)
+
+        self.size_table = QtWidgets.QTableWidget(0, 5)
+        self.size_table.setHorizontalHeaderLabels(
+            ["Entity", "Type", "Dim", "Mesh group", "Size [mm]"]
+        )
+        self.size_table.verticalHeader().setVisible(False)
+        self.size_table.horizontalHeader().setStretchLastSection(True)
+        self.size_table.setMinimumHeight(200)
+        self.size_table.setMaximumHeight(190)
+        self.size_table.itemChanged.connect(self.on_size_changed)
+
+        slay.addWidget(self.size_table)
+
+        size_hint = QtWidgets.QLabel(
+            "Type a size in the last column to refine (or coarsen) an "
+            "entity, e.g. the air gap or a thin boundary. Empty = the "
+            "global minimum / maximum below. The size is saved in the "
+            "entity. The global limits are widened automatically if a "
+            "local size is outside them. Tip: keep similar sizes on the "
+            "two sides of a sliding interface."
+        )
+        size_hint.setWordWrap(True)
+        slay.addWidget(size_hint)
+
+        self.size_table.setMaximumHeight(16777215)
+        adv_lay.addWidget(size_box, 1)
+
+        # periodic side planes
+
+        per_box = QtWidgets.QGroupBox(
+            "Periodic side planes (3D): identical meshes on two boundaries")
+        play = QtWidgets.QVBoxLayout(per_box)
+
+        self.per_loading = False
+        self.periodic_done = []
+
+        self.per_table = QtWidgets.QTableWidget(0, 2)
+        self.per_table.setHorizontalHeaderLabels(
+            ["Boundary (slave)", "Same mesh as (master)"])
+        self.per_table.verticalHeader().setVisible(False)
+        self.per_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.Stretch)
+        self.per_table.setMinimumHeight(110)
+        play.addWidget(self.per_table)
+
+        prow = QtWidgets.QHBoxLayout()
+
+        self.per_axis = QtWidgets.QComboBox()
+        self.per_axis.addItems(list(PERIODIC_AXES))
+        self.per_axis.currentIndexChanged.connect(
+            lambda _i: self.save_periodic())
+
+        self.per_angle = QtWidgets.QDoubleSpinBox()
+        self.per_angle.setRange(0.001, 360.0)
+        self.per_angle.setDecimals(4)
+        self.per_angle.setValue(90.0)
+        self.per_angle.setSuffix(" deg")
+        self.per_angle.valueChanged.connect(lambda _v: self.save_periodic())
+
+        add_pair = QtWidgets.QPushButton("Add pair")
+        add_pair.clicked.connect(lambda: self.add_periodic_row())
+        del_pair = QtWidgets.QPushButton("Remove pair")
+        del_pair.clicked.connect(self.remove_periodic_row)
+
+        prow.addWidget(QtWidgets.QLabel("Rotation axis (through 0,0,0):"))
+        prow.addWidget(self.per_axis)
+        prow.addWidget(QtWidgets.QLabel("Angle:"))
+        prow.addWidget(self.per_angle)
+        prow.addStretch(1)
+        prow.addWidget(add_pair)
+        prow.addWidget(del_pair)
+        play.addLayout(prow)
+
+        per_hint = QtWidgets.QLabel(
+            "The master mesh is rotated onto the slave (Gmsh Periodic "
+            "Surface), for Conforming BC. The two boundaries of a pair must "
+            "be in the same mesh group (stator sides together, rotor sides "
+            "together). Faces are paired automatically; the sign of the "
+            "angle is found automatically. Faces without a partner are "
+            "reported and stay free.")
+        per_hint.setWordWrap(True)
+        play.addWidget(per_hint)
+
+        adv_lay.addWidget(per_box)
+
+        # mesh size
+
+        group_mesh = QtWidgets.QGroupBox("Mesh size")
+        form = QtWidgets.QFormLayout(group_mesh)
+
+        self.mesh_min = QtWidgets.QDoubleSpinBox()
+        self.mesh_min.setRange(0.001, 100000)
+        self.mesh_min.setValue(0.5)
+        self.mesh_min.setDecimals(3)
+
+        self.mesh_max = QtWidgets.QDoubleSpinBox()
+        self.mesh_max.setRange(0.001, 100000)
+        self.mesh_max.setValue(DEFAULT_MESH_SIZE)
+        self.mesh_max.setDecimals(3)
+
+        self.fuse_tol = QtWidgets.QDoubleSpinBox()
+        self.fuse_tol.setRange(0.0, 10.0)
+        self.fuse_tol.setDecimals(5)
+        self.fuse_tol.setValue(DEFAULT_FUSE_TOLERANCE)
+        self.fuse_tol.setToolTip(
+            "Tolerance of generalFuse (mm) when several objects are fused"
+        )
+
+        form.addRow("Minimum element size:", self.mesh_min)
+        form.addRow("Maximum element size:", self.mesh_max)
+        form.addRow("Fuse tolerance [mm]:", self.fuse_tol)
+
+        ram = total_ram_gb()
+
+        self.ram_limit = QtWidgets.QDoubleSpinBox()
+        self.ram_limit.setRange(0.0, 4096.0)
+        self.ram_limit.setDecimals(1)
+        self.ram_limit.setSuffix(" GB")
+        self.ram_limit.setValue(
+            round(ram * DEFAULT_RAM_FRACTION, 1) if ram else 16.0)
+        self.ram_limit.setToolTip(
+            "Maximum memory for Gmsh and ElmerGrid. Above it they stop with "
+            "an error instead of freezing the PC. 0 = no limit.%s"
+            % ("  (this PC: %.1f GB RAM)" % ram if ram else "")
+        )
+
+        form.addRow("RAM limit (fusion, Gmsh, ElmerGrid):", self.ram_limit)
+
+        cpus = os.cpu_count() or 1
+
+        self.fuse_threads = QtWidgets.QSpinBox()
+        self.fuse_threads.setRange(1, cpus)
+        self.fuse_threads.setValue(min(2, cpus))
+        self.fuse_threads.setToolTip(
+            "CPU threads used by OpenCASCADE to fuse the solids. Every "
+            "thread needs its own memory: fewer threads = slower but much "
+            "less RAM. Use 1 if the fusion crashes."
+        )
+
+        form.addRow("Fusion threads:", self.fuse_threads)
+
+        self.preview_check = QtWidgets.QCheckBox(
+            "Show the generated mesh in the FreeCAD 3D view "
+            "(3D: the named boundaries only)"
+        )
+        self.preview_check.setChecked(True)
+
+        form.addRow(self.preview_check)
+
+        main_lay.addWidget(group_mesh)
+
+        # output
+
+        group_output = QtWidgets.QGroupBox("Output")
+        output_layout = QtWidgets.QHBoxLayout(group_output)
+
+        self.output_path = QtWidgets.QLineEdit(
+            os.path.expanduser("~/ElmerProjects")
+        )
+
+        browse_button = QtWidgets.QPushButton("Browse")
+        browse_button.clicked.connect(self.browse_directory)
+
+        output_layout.addWidget(self.output_path)
+        output_layout.addWidget(browse_button)
+
+        main_lay.addWidget(group_output)
+
+        # log
+
+        layout.addWidget(QtWidgets.QLabel("Log:"))
+
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(20000)
+        self.log.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        self.log.setFixedHeight(100)
+
+        layout.addWidget(self.log)           # log: small, fixed height
+
+        # buttons
+
+        buttons = QtWidgets.QHBoxLayout()
+
+        self.plan_button = QtWidgets.QPushButton("Check plan")
+        self.plan_button.setMinimumHeight(40)
+        self.plan_button.setToolTip(
+            "Shows the Gmsh volumes / surfaces / curves of every entity, "
+            "without meshing"
+        )
+        self.plan_button.clicked.connect(self.check_plan)
+
+        self.generate_button = QtWidgets.QPushButton("Generate Elmer Mesh")
+        self.generate_button.setMinimumHeight(40)
+        self.generate_button.clicked.connect(self.generate_mesh)
+
+        self.stop_button = QtWidgets.QPushButton("Stop")
+        self.stop_button.setMinimumHeight(40)
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop)
+
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.setMinimumHeight(40)
+        close_button.clicked.connect(self.close)
+
+        buttons.addWidget(self.plan_button)
+        buttons.addWidget(self.generate_button, 2)
+        buttons.addWidget(self.stop_button)
+        buttons.addWidget(close_button)
+
+        layout.addLayout(buttons)
+
+        self.refresh_groups()
+
+    # --------------------------------------------------------
+    # LOG
+    # --------------------------------------------------------
+
+    def write_log(self, message):
+
+        self.log.appendPlainText(str(message))
+
+        self.file_log(str(message) + "\n")
+
+        QtWidgets.QApplication.processEvents()
+
+    # --------------------------------------------------------
+
+    def file_log(self, text):
+        """
+        Copy of the log on disk, written at once (fsync): if the PC freezes
+        or reboots, mesh_log.txt shows the last step that was running.
+        """
+
+        if not getattr(self, "log_file", None):
+            return
+
+        try:
+            with open(self.log_file, "a") as f:
+                stamp = datetime.datetime.now().strftime("%H:%M:%S ")
+                f.write("".join(stamp + l + "\n"
+                                for l in text.rstrip("\n").split("\n")))
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+
+    def browse_directory(self):
+
+        directory = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select output directory", os.path.expanduser("~")
+        )
+
+        if directory:
+            self.output_path.setText(directory)
+
+    # --------------------------------------------------------
+    # GROUPS
+    # --------------------------------------------------------
+
+    def refresh_groups(self, split=False):
+        """
+        Reads the entities again. The ticks of the groups are kept; a new
+        group is ticked, except that when 2D and 3D groups exist together
+        only those of the dimension of the LAST entity created are ticked
+        (2D and 3D cannot be meshed together).
+        """
+
+        ticks = {}
+
+        for r in range(self.table.rowCount()):
+
+            item = self.table.item(r, 0)
+
+            if item is not None:
+                ticks[item.data(QtCore.Qt.UserRole)] = (
+                    item.checkState() == QtCore.Qt.Checked
+                )
+
+        self.table.blockSignals(True)
+
+        self.table.setRowCount(0)
+        self.groups = {}
+        self.entities = []
+        self.fill_size_table()
+
+        doc = App.ActiveDocument
+
+        if doc is None:
+            self.table.blockSignals(False)
+            return
+
+        entities, warnings = collect_entities(doc)
+
+        for w in warnings:
+            self.write_log("WARNING: " + w)
+
+        if not entities:
+
+            self.table.blockSignals(False)
+
+            self.write_log(
+                "No entities yet: create them with ElmerEntities.FCMacro."
+            )
+
+            self.update_kind_label()
+
+            return
+
+        for w in assign_groups(entities):
+            self.write_log("WARNING: " + w)
+
+        if split:       # slow on big models: only when planning / meshing
+            self.write_log("Checking sliding interfaces ...")
+            try:
+                for line in split_sliding(entities, self.fuse_tol.value()):
+                    self.write_log(line)
+            except Exception as ex:
+                self.write_log(
+                    "WARNING: sliding-interface check failed: %s" % ex)
+
+        n_body = sum(1 for e in entities if e["role"] == "Body")
+
+        self.write_log(
+            "Entities found: %d bodies, %d boundaries." % (
+                n_body, len(entities) - n_body)
+        )
+
+        try:
+            self.groups = build_groups(entities)
+        except PlanError as e:
+
+            self.table.blockSignals(False)
+
+            self.write_log("PROBLEM with the entities:\n" + str(e))
+
+            self.update_kind_label()
+
+            return
+
+        self.entities = entities
+
+        names = sorted(self.groups, key=natural_key)
+
+        dims = {self.groups[n]["dim"] for n in names}
+
+        # the dimension of the last entity created (creation order)
+        last = max(entities, key=lambda e: e["index"])
+
+        last_dim = self.groups[last["group"]]["dim"]
+
+        if len(dims) > 1:
+            self.write_log(
+                "2D and 3D groups exist together: %s. They cannot be "
+                "meshed together: only the %dD groups are ticked (the "
+                "last entity created is %dD)."
+                % (", ".join("%s (%dD)" % (n, self.groups[n]["dim"])
+                             for n in names), last_dim, last_dim)
+            )
+
+        self.table.setRowCount(len(names))
+
+        for r, name in enumerate(names):
+
+            g = self.groups[name]
+
+            if name in ticks:
+                tick = ticks[name]
+            else:
+                tick = (len(dims) == 1) or (g["dim"] == last_dim)
+
+            check = QtWidgets.QTableWidgetItem("")
+            check.setFlags(
+                QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+            )
+            check.setCheckState(
+                QtCore.Qt.Checked if tick else QtCore.Qt.Unchecked
+            )
+            check.setData(QtCore.Qt.UserRole, name)
+
+            self.table.setItem(r, 0, check)
+
+            for c, text in enumerate([
+                name, DIM_TEXT.get(g["dim"], "?"), str(len(g["bodies"])),
+                str(len(g["boundaries"])),
+                "fuse" if g["mode"] == "fuse" else "one object"
+            ], start=1):
+
+                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+        self.table.resizeColumnsToContents()
+
+        self.table.blockSignals(False)
+
+        self.fill_size_table()
+        self.fill_periodic_table()
+
+        self.update_kind_label()
+
+    # --------------------------------------------------------
+
+    def browse_program(self, edit):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Program", edit.text() or os.path.expanduser("~")
+        )
+
+        if path:
+            edit.setText(path)
+            self.programs_changed()
+
+    # --------------------------------------------------------
+
+    def programs_changed(self):
+        """Use (and remember) the Gmsh / ElmerGrid of the Programs box."""
+
+        global GMSH, ELMERGRID
+
+        GMSH = self.gmsh_edit.text().strip() or GMSH
+        ELMERGRID = self.grid_edit.text().strip() or ELMERGRID
+
+        _MESH_PREFS.SetString("GmshPath", GMSH)
+        _MESH_PREFS.SetString("ElmerGridPath", ELMERGRID)
+
+    # --------------------------------------------------------
+
+    def fill_size_table(self):
+        """One row per entity; the size column is editable."""
+
+        self.size_table.blockSignals(True)
+        self.size_table.setRowCount(0)
+
+        ents = sorted(self.entities, key=lambda e: (
+            e["role"] != "Body", natural_key(e["name"])))
+
+        self.size_table.setRowCount(len(ents))
+
+        for r, e in enumerate(ents):
+
+            texts = [e["name"], e["role"], DIM_TEXT.get(e["dim"], "?"),
+                     e.get("group", "")]
+
+            for c, text in enumerate(texts):
+                item = QtWidgets.QTableWidgetItem(text)
+                item.setFlags(QtCore.Qt.ItemIsEnabled)
+                self.size_table.setItem(r, c, item)
+
+            size = e.get("size", 0.0)
+
+            item = QtWidgets.QTableWidgetItem(
+                "%.6g" % size if size > 0 else "")
+            item.setData(QtCore.Qt.UserRole, e["name"])
+
+            self.size_table.setItem(r, 4, item)
+
+        self.size_table.resizeColumnsToContents()
+        self.size_table.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def on_size_changed(self, item):
+        """Saves the typed size in the entity object."""
+
+        if item.column() != 4:
+            return
+
+        name = item.data(QtCore.Qt.UserRole)
+        text = item.text().strip().replace(",", ".")
+
+        try:
+            size = float(text) if text else 0.0
+            if size < 0:
+                raise ValueError
+        except ValueError:
+            self.write_log("WARNING: '%s' is not a valid size." % text)
+            size = 0.0
+            self.size_table.blockSignals(True)
+            item.setText("")
+            self.size_table.blockSignals(False)
+
+        for e in self.entities:
+
+            if e["name"] != name:
+                continue
+
+            e["size"] = size
+            o = e["obj"]
+
+            try:
+                if SIZE_PROP not in o.PropertiesList:
+                    o.addProperty(
+                        "App::PropertyFloat", SIZE_PROP, "Elmer",
+                        "Local mesh element size [mm]; 0 = global size")
+                setattr(o, SIZE_PROP, size)
+            except Exception as ex:
+                self.write_log("WARNING: could not save the size: %s" % ex)
+
+    # --------------------------------------------------------
+
+    def update_kind_label(self, made=None):
+        """Says if a 2D or a 3D mesh will be (or was) made."""
+
+        names = self.checked_groups()
+
+        dims = sorted({self.groups[n]["dim"] for n in names
+                       if n in self.groups})
+
+        if made:
+
+            self.kind_label.setText(made)
+
+        elif not dims:
+
+            self.kind_label.setText("")
+
+        elif len(dims) > 1:
+
+            self.kind_label.setText(
+                "The ticked groups are 2D and 3D: mesh them separately."
+            )
+
+        else:
+
+            self.kind_label.setText(
+                "Will generate a %dD mesh (%s)." % (
+                    dims[0],
+                    "tetrahedra, Gmsh -3" if dims[0] == 3
+                    else "triangles, Gmsh -2"
+                )
+            )
+
+    # --------------------------------------------------------
+
+    def checked_groups(self):
+
+        names = []
+
+        for r in range(self.table.rowCount()):
+
+            item = self.table.item(r, 0)
+
+            if item is not None and item.checkState() == QtCore.Qt.Checked:
+                names.append(item.data(QtCore.Qt.UserRole))
+
+        return names
+
+    # --------------------------------------------------------
+    # PLAN
+    # --------------------------------------------------------
+
+    def work_dir(self):
+        """Output folder ElmerMesh (created) + the log file in it."""
+
+        output = os.path.abspath(
+            os.path.expanduser(self.output_path.text())
+        )
+
+        work = os.path.join(output, "ElmerMesh")
+
+        os.makedirs(work, exist_ok=True)
+
+        self.log_file = os.path.join(work, "mesh_log.txt")
+
+        return work
+
+    # --------------------------------------------------------
+
+    def run_plan_worker(self, group, gname, work):
+        """
+        Fuses the shapes of a group in a separate freecadcmd process
+        (with the RAM limit). Returns the plan.
+        """
+
+        cmd = find_freecadcmd()
+
+        if not cmd:
+            raise PlanError(
+                "The FreeCAD console program (freecadcmd / FreeCADCmd) was "
+                "not found. It is needed to fuse the solids outside FreeCAD "
+                "(with a memory limit). Write its full path in FREECADCMD at "
+                "the top of the macro."
+            )
+
+        pdir = os.path.join(work, "plan_" + sanitize(gname))
+
+        if os.path.isdir(pdir):
+            shutil.rmtree(pdir)
+
+        os.makedirs(pdir)
+
+        job = {
+            "dim": group["dim"],
+            "tolerance": self.fuse_tol.value(),
+            "bodies": [],
+            "boundaries": [],
+            "n_objects": len({e["base"].Name for e in
+                              group["bodies"] + group["boundaries"]}),
+            "result_brep": os.path.join(pdir, "fused.brep"),
+            "result_json": os.path.join(pdir, "plan.json"),
+        }
+
+        # every entity -> one BREP compound (its solids / faces / edges)
+        for k, e in enumerate(group["bodies"] + group["boundaries"]):
+
+            shape = e["base"].Shape
+
+            if e["role"] == "Body" and (group["dim"] == 3 or not e["subs"]):
+
+                items = list(shape.Solids) if e["dim"] == 3 \
+                    else list(shape.Faces)
+
+                if not items:
+                    raise PlanError(
+                        "Entity %s: the object %s has no %s." % (
+                            e["name"], e["base"].Label,
+                            "solid" if e["dim"] == 3 else "face"))
+
+            else:
+
+                items = [shape.getElement(s) for s in e["subs"]]
+
+            path = os.path.join(pdir, "entity_%d.brep" % k)
+
+            Part.makeCompound(items).exportBrep(path)
+
+            job["bodies" if e["role"] == "Body" else "boundaries"].append(
+                {"name": e["name"], "dim": e["dim"], "brep": path})
+
+        job_file = os.path.join(pdir, "job.json")
+
+        with open(job_file, "w") as f:
+            json.dump(job, f, indent=1)
+
+        worker = os.path.join(pdir, "plan_worker.py")
+
+        with open(worker, "w") as f:
+            f.write(WORKER_SOURCE)
+
+        self.write_log("Fusing in a separate process (freecadcmd) ...")
+
+        progress = os.path.join(pdir, "progress.txt")
+
+        try:
+            self.execute_command(
+                [cmd, worker], pdir,
+                {"ELMER_PLAN_JOB": job_file, "ELMER_PLAN_PROGRESS": progress},
+                threads=self.fuse_threads.value())
+        except RuntimeError as e:
+            if not os.path.isfile(job["result_json"]):
+                if self.cancelled:
+                    raise
+                self.fusion_failed(gname, group, job, job_file, worker,
+                                   cmd, pdir, str(e))
+
+        if not os.path.isfile(job["result_json"]):
+            raise RuntimeError(
+                "The fusion process gave no result (see the log).")
+
+        with open(job["result_json"], "r") as f:
+            out = json.load(f)
+
+        if "error" in out:
+            raise PlanError(out["error"])
+
+        tags = {
+            name: {int(d): set(ids) for d, ids in t.items()}
+            for name, t in out["tags"].items()
+        }
+
+        items = {
+            int(d): {int(i): (v[0], (v[1], v[2], v[3]),
+                              tuple(v[4:10]) if len(v) >= 10 else None)
+                     for i, v in lst.items()}
+            for d, lst in out["items"].items()
+        }
+
+        return {
+            "mode": "fuse", "shape": None, "brep": job["result_brep"],
+            "tags": tags, "notes": out["notes"], "items": items,
+            "amount": out["amount"],
+        }
+
+    # --------------------------------------------------------
+
+    def fusion_failed(self, gname, group, job, job_file, worker, cmd, pdir,
+                      error):
+        """
+        The fusion process crashed. Offers a diagnosis (3D): every solid is
+        checked and the touching pairs are fused one by one, single-thread.
+        Always raises RuntimeError with what was found.
+        """
+
+        text = ("Fusing the solids of group '%s' failed:\n%s\n\nPossible "
+                "fixes: fewer 'Fusion threads' (1), fuse tolerance 0.001 "
+                "instead of 0 or the reverse, simplify / repair the solids, "
+                "or mesh a smaller part of the machine." % (gname, error))
+
+        if group["dim"] != 3:
+            raise RuntimeError(text)
+
+        reply = QtWidgets.QMessageBox.question(
+            self, "Fusion crashed",
+            text + "\n\nRun a DIAGNOSIS to find which solids make it "
+            "crash? (each solid is checked and every pair of touching "
+            "solids is fused alone, on one thread; it can take a few "
+            "minutes)",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.Yes
+        )
+
+        if reply != QtWidgets.QMessageBox.Yes:
+            raise RuntimeError(text)
+
+        job = dict(job)
+        job["mode"] = "diagnose"
+        job["result_json"] = os.path.join(pdir, "diagnosis.json")
+
+        diag_job = os.path.join(pdir, "job_diagnose.json")
+
+        with open(diag_job, "w") as f:
+            json.dump(job, f, indent=1)
+
+        progress = os.path.join(pdir, "diagnosis_progress.txt")
+
+        self.write_log("")
+        self.write_log("=" * 60)
+        self.write_log("DIAGNOSIS of group %s" % gname)
+
+        crash = None
+
+        try:
+            self.execute_command(
+                [cmd, worker], pdir,
+                {"ELMER_PLAN_JOB": diag_job, "ELMER_PLAN_PROGRESS": progress},
+                threads=1)
+        except RuntimeError as e:
+            if self.cancelled:
+                raise
+            crash = str(e)
+
+        found = []
+
+        if os.path.isfile(job["result_json"]):
+
+            with open(job["result_json"], "r") as f:
+                out = json.load(f)
+
+            found += out.get("diagnosis", [])
+
+            if out.get("invalid"):
+                found.append("INVALID solids (repair them first): "
+                             + ", ".join(out["invalid"]))
+
+            if out.get("error"):
+                found.append(out["error"])
+
+        else:
+
+            last = ""
+
+            try:
+                with open(progress, "r") as f:
+                    lines = [l.rstrip("\n") for l in f if l.strip()]
+                invalid = [l.strip() for l in lines if "INVALID" in l]
+                if invalid:
+                    found.append("Invalid solids:\n   " + "\n   ".join(invalid))
+                last = next((l for l in reversed(lines)
+                             if l.startswith(("PAIR", "CHECK"))), "")
+            except Exception:
+                pass
+
+            if last.startswith("PAIR"):
+                found.append(
+                    "The crash happens when fusing the pair:\n   %s\nThese "
+                    "two solids probably have faces that are ALMOST but not "
+                    "exactly coincident, or one of them is damaged. Make "
+                    "the touching faces exactly identical (same sketch / "
+                    "same cut), or leave a small gap, or check / refine "
+                    "the two solids." % last[5:])
+            elif last.startswith("CHECK"):
+                found.append("The crash happens while checking the solid "
+                             "%s: this solid is damaged." % last[6:])
+            else:
+                found.append("The diagnosis crashed too (%s)." % crash)
+
+        for line in found:
+            self.write_log(line)
+
+        raise RuntimeError(text + "\n\nDIAGNOSIS:\n" + "\n".join(found))
+
+    # --------------------------------------------------------
+
+    def make_plans(self, names, work):
+        """Plans of the groups (raises PlanError). Returns {group: plan}."""
+
+        plans = {}
+
+        for name in names:
+
+            g = self.groups[name]
+
+            self.write_log("Group %s (%s, %s) ..." % (
+                name, DIM_TEXT[g["dim"]],
+                "fuse" if g["mode"] == "fuse" else "one object"))
+
+            if g["mode"] == "direct":
+                plan = plan_direct(g)
+            else:
+                plan = self.run_plan_worker(g, name, work)
+
+            for note in plan["notes"]:
+                self.write_log("   " + note)
+
+            try:
+                check_missing(g, plan)
+            except PlanError as ex:
+                problems = [n for n in plan["notes"]
+                            if n.startswith("PROBLEM")]
+                bodies = ", ".join(b["name"] for b in g["bodies"])
+                raise PlanError(
+                    "%s\n\nGroup '%s' (bodies: %s)%s" % (
+                        ex, name, bodies,
+                        ("\n\n" + "\n".join(problems)) if problems else ""))
+
+            plans[name] = plan
+
+            for e in g["bodies"] + g["boundaries"]:
+
+                parts = [
+                    "%s{%s}" % (PHYSICAL_KEYWORD[d], short_list(ids))
+                    for d, ids in sorted(plan["tags"][e["name"]].items(),
+                                         reverse=True) if ids
+                ]
+
+                self.write_log("   %-9s %-20s -> %s" % (
+                    e["role"], e["name"], "  ".join(parts)))
+
+        return plans
+
+    # --------------------------------------------------------
+
+    def check_plan(self):
+
+        self.cancelled = False
+
+        self.set_running(True)
+
+        try:
+
+            work = self.work_dir()
+
+            self.refresh_groups(split=True)
+
+            if not self.groups:
+                raise PlanError(
+                    "No mesh group: create entities with ElmerEntities "
+                    "(at least one body) - see the log above."
+                )
+
+            names = self.checked_groups()
+
+            if not names:
+                raise PlanError("No mesh group is ticked.")
+
+            for p in entity_problems(self.entities):
+                self.write_log("WARNING: " + p)
+
+            self.write_log("-" * 60)
+            self.write_log("PLAN (no meshing)")
+
+            self.make_plans(names, work)
+
+            self.write_log("Plan OK.")
+
+        except PlanError as e:
+
+            self.write_log("ERROR: " + str(e))
+
+            QtWidgets.QMessageBox.warning(self, "Plan", str(e))
+
+        except Exception as e:
+
+            self.write_log("ERROR: %s" % e)
+
+            if not self.cancelled:
+                QtWidgets.QMessageBox.warning(self, "Plan", str(e))
+
+        finally:
+
+            self.set_running(False)
+
+    # --------------------------------------------------------
+    # COMMAND EXECUTION (the window stays alive)
+    # --------------------------------------------------------
+
+    def execute_command(self, command, working_dir, extra_env=None,
+                        threads=None):
+
+        self.write_log("")
+        self.write_log("COMMAND:  " + " ".join(command))
+
+        # memory limit: the program stops with an error instead of
+        # filling the RAM of the PC
+        limit_gb = self.ram_limit.value()
+        prlimit = shutil.which("prlimit")
+
+        if limit_gb > 0 and prlimit:
+            run = [prlimit, "--as=%d" % int(limit_gb * 1024 ** 3)] + command
+            self.write_log("(memory limit: %.1f GB)" % limit_gb)
+        else:
+            run = list(command)
+            if limit_gb > 0:
+                self.write_log(
+                    "WARNING: 'prlimit' not found, no memory limit for "
+                    "this command.")
+
+        # fewer CPU cores = fewer OpenCASCADE threads = less memory at once
+        taskset = shutil.which("taskset")
+
+        if threads and taskset:
+            run = [taskset, "-c", "0-%d" % (threads - 1)] + run
+            self.write_log("(CPU threads: %d)" % threads)
+
+        self.last_output = ""
+
+        proc = QtCore.QProcess(self)
+
+        self.proc = proc
+
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        # fewer malloc arenas: less reserved memory with many threads
+        env.insert("MALLOC_ARENA_MAX", "2")
+        for k, v in (extra_env or {}).items():
+            env.insert(k, v)
+        proc.setProcessEnvironment(env)
+
+        proc.setWorkingDirectory(working_dir)
+        proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+
+        proc.start(run[0], run[1:])
+
+        if not proc.waitForStarted(10000):
+
+            self.proc = None
+
+            raise RuntimeError("Could not start: " + command[0])
+
+        while not proc.waitForFinished(100):
+
+            chunk = bytes(proc.readAll()).decode("utf-8", errors="replace")
+
+            if chunk:
+                self.log.moveCursor(QtGui.QTextCursor.End)
+                self.log.insertPlainText(chunk)
+                self.file_log(chunk)
+                self.last_output = (self.last_output + chunk)[-20000:]
+                self.log.ensureCursorVisible()
+
+            QtWidgets.QApplication.processEvents()
+
+            if self.cancelled:
+                proc.kill()
+
+        chunk = bytes(proc.readAll()).decode("utf-8", errors="replace")
+
+        if chunk:
+            self.log.moveCursor(QtGui.QTextCursor.End)
+            self.log.insertPlainText(chunk)
+            self.file_log(chunk)
+            self.last_output = (self.last_output + chunk)[-20000:]
+
+        code = proc.exitCode()
+        crashed = proc.exitStatus() == QtCore.QProcess.CrashExit
+
+        self.proc = None
+
+        if self.cancelled:
+            raise RuntimeError("Stopped by the user.")
+
+        if crashed or code != 0:
+
+            hint = ""
+
+            if "SIGSEGV" in self.last_output or \
+                    "Segmentation fault" in self.last_output:
+                hint = (
+                    "\n\nThe program crashed inside OpenCASCADE "
+                    "(segmentation fault). This happens when the geometry "
+                    "is too hard for it (near-coincident faces, bad solids) "
+                    "or when it ran out of the %.1f GB limit." % limit_gb
+                )
+
+            elif limit_gb > 0 and prlimit:
+                hint = (
+                    "\n\nIf the log shows a memory error (bad_alloc, "
+                    "'out of memory', 'Cannot allocate memory') the mesh "
+                    "needed more than the %.1f GB limit: use a larger "
+                    "element size (or a smaller model / air region), or "
+                    "raise the RAM limit." % limit_gb
+                )
+
+            raise RuntimeError(
+                "%s %s%s" % (
+                    os.path.basename(command[0]),
+                    "crashed" if crashed else
+                    "failed with exit code %d" % code,
+                    hint)
+            )
+
+    # --------------------------------------------------------
+
+    def stop(self):
+
+        self.cancelled = True
+
+        self.write_log("Stopping ...")
+
+        if self.proc is not None:
+            self.proc.kill()
+
+    # --------------------------------------------------------
+    # 2D: FreeCAD Edge / Face NUMBERS -> Gmsh curve / surface TAGS
+    # --------------------------------------------------------
+
+    def read_gmsh_curves(self, msh_file):
+        """{gmsh curve tag: [node points]} from a msh2 file."""
+
+        with open(msh_file, "r") as f:
+            lines = [l.strip() for l in f]
+
+        i = lines.index("$Nodes")
+        n = int(lines[i + 1])
+        nodes = {}
+
+        for l in lines[i + 2:i + 2 + n]:
+            p = l.split()
+            nodes[int(p[0])] = App.Vector(
+                float(p[1]), float(p[2]), float(p[3]))
+
+        i = lines.index("$Elements")
+        m = int(lines[i + 1])
+        curves = {}
+
+        for l in lines[i + 2:i + 2 + m]:
+            p = [int(x) for x in l.split()]
+            if p[1] != 1:                      # 2-node line only
+                continue
+            nt = p[2]
+            ctag = p[4] if nt >= 2 else p[3]   # elementary tag
+            curves.setdefault(ctag, set()).update(p[3 + nt:])
+
+        return {c: [nodes[k] for k in ks] for c, ks in curves.items()}
+
+    # --------------------------------------------------------
+
+    def map_2d_tags(self, shape, entities, plan, name, work, brep_path):
+        """
+        The numbers of the FreeCAD edges / faces are NOT the tags of the
+        Gmsh curves / surfaces (Gmsh numbers them in its own order). Gmsh
+        imports the BREP once (healing OFF), writes a coarse 1D mesh and
+        the boundary curves of every surface; every FreeCAD edge / face is
+        matched by geometry. Returns {entity name: {dim: set(gmsh ids)}}.
+        """
+
+        map_geo = os.path.join(work, name + "_map.geo")
+        map_msh = os.path.join(work, name + "_map.msh")
+        map_txt = os.path.join(work, name + "_map.txt")
+
+        for f in (map_msh, map_txt):
+            if os.path.isfile(f):
+                os.remove(f)
+
+        script = (
+            'SetFactory("OpenCASCADE");\n\n'
+            'Geometry.OCCFixDegenerated = 0;\n'
+            'Geometry.OCCFixSmallEdges = 0;\n'
+            'Geometry.OCCFixSmallFaces = 0;\n'
+            'Geometry.OCCSewFaces = 0;\n\n'
+            'v() = ShapeFromFile("%s");\n'
+            'Mesh.MshFileVersion = 2.2;\n'
+            'Mesh.Binary = 0;\n'
+            'Mesh.SaveAll = 1;\n'
+            'Transfinite Curve{:} = 3;\n'
+            'Printf("MAP") > "%s";\n'
+            'ss() = Surface{:};\n'
+            'For i In {0:#ss()-1}\n'
+            '  bnd() = Boundary{ Surface{ss(i)}; };\n'
+            '  For j In {0:#bnd()-1}\n'
+            '    Printf("SC %%g %%g", ss(i), Abs(bnd(j))) >> "%s";\n'
+            '  EndFor\n'
+            'EndFor\n'
+        ) % (brep_path, name + "_map.txt", name + "_map.txt")
+
+        with open(map_geo, "w") as f:
+            f.write(script)
+
+        self.write_log("Mapping FreeCAD edges / faces to Gmsh tags ...")
+
+        self.execute_command(
+            [GMSH, name + "_map.geo", "-1", "-format", "msh2",
+             "-o", name + "_map.msh"], work)
+
+        if not (os.path.isfile(map_msh) and os.path.isfile(map_txt)):
+            raise RuntimeError("Gmsh mapping run failed for " + name + ".")
+
+        curves = self.read_gmsh_curves(map_msh)
+
+        surf_bnd = {}
+
+        with open(map_txt, "r") as f:
+            for l in f:
+                p = l.split()
+                if len(p) == 3 and p[0] == "SC":
+                    surf_bnd.setdefault(
+                        int(float(p[1])), set()).add(int(float(p[2])))
+
+        tol = max(1e-7, 1e-5 * shape.BoundBox.DiagonalLength)
+
+        def fc_edge_index(edge):
+            for k, e in enumerate(shape.Edges, 1):
+                if e.isSame(edge):
+                    return k
+            return None
+
+        face_edges = {}
+        needed = set()
+
+        for e in entities:
+
+            ids = plan["tags"][e["name"]]
+
+            if e["role"] == "Boundary":
+                needed.update(ids.get(1, set()))
+            else:
+                for fi in ids.get(2, set()):
+                    ks = set()
+                    for ed in shape.Faces[fi - 1].Edges:
+                        k = fc_edge_index(ed)
+                        if k is not None:
+                            ks.add(k)
+                    face_edges[fi] = ks
+                    needed.update(ks)
+
+        edge_map = {}
+
+        for k in sorted(needed):
+
+            edge = shape.Edges[k - 1]
+
+            def curves_on(t):
+                bb = edge.BoundBox
+                bb.enlarge(t)
+                res = []
+                for c, pts in curves.items():
+                    if not all(bb.isInside(p) for p in pts):
+                        continue
+                    if all(edge.distToShape(Part.Vertex(p))[0] < t
+                           for p in pts):
+                        res.append(c)
+                return res
+
+            found = curves_on(tol)
+
+            if not found:
+                found = curves_on(100.0 * tol)
+                if found:
+                    self.write_log(
+                        "  Edge%d matched with a looser tolerance." % k)
+
+            if not found:
+
+                a = edge.Vertexes[0].Point
+                b = edge.Vertexes[-1].Point
+
+                raise RuntimeError(
+                    "Edge%d of %s has no matching Gmsh curve.\n"
+                    "Length %.6g mm, from (%.4f, %.4f, %.4f) to "
+                    "(%.4f, %.4f, %.4f).\nA very small edge (a sketch line "
+                    "that does not end exactly on another) is the usual "
+                    "cause: fix the sketch, rebuild the faces and update "
+                    "the entities." % (k, name, edge.Length, a.x, a.y, a.z,
+                                       b.x, b.y, b.z))
+
+            edge_map[k] = sorted(found)
+
+        face_map = {}
+
+        for fi, ks in face_edges.items():
+
+            target = set()
+            for k in ks:
+                target.update(edge_map[k])
+
+            found = [sf for sf, b in surf_bnd.items() if b == target]
+
+            if not found:
+                raise RuntimeError(
+                    "Face%d of %s has no matching Gmsh surface." % (fi, name))
+
+            face_map[fi] = sorted(found)
+
+        mapped = {}
+
+        for e in entities:
+
+            ids = plan["tags"][e["name"]]
+
+            if e["role"] == "Boundary":
+                g = sorted({x for i in ids.get(1, set()) for x in edge_map[i]})
+                mapped[e["name"]] = {1: set(g)}
+                if g != sorted(ids.get(1, set())):
+                    self.write_log("  %s: FreeCAD %s -> Gmsh %s" % (
+                        e["name"], sorted(ids.get(1, set())), g))
+            else:
+                g = sorted({x for i in ids.get(2, set()) for x in face_map[i]})
+                mapped[e["name"]] = {2: set(g)}
+                if g != sorted(ids.get(2, set())):
+                    self.write_log("  %s: FreeCAD %s -> Gmsh %s" % (
+                        e["name"], sorted(ids.get(2, set())), g))
+
+        self.write_log("Mapping done.")
+
+        return mapped
+
+    def map_3d_tags(self, shape, entities, plan, name, work, brep_path,
+                    extra=(), facemap=None):
+        """
+        Gmsh volume / surface tags of the entities that HAVE A LOCAL SIZE
+        (only those need them). Gmsh prints the bounding box of every
+        volume and surface; every FreeCAD solid / face of these entities is
+        matched by its bounding box. Ties between surfaces are decided by
+        the center and area of a coarse surface mesh. No distance
+        computations: fast also with thousands of faces.
+        Returns {entity name: {dim: set(gmsh ids)}}.
+        """
+
+        want = [e for e in entities
+                if e.get("size", 0.0) > 0 or e["name"] in extra]
+
+        if not want:
+            return {}
+
+        # a copy WITHOUT display triangulation: its bounding boxes are then
+        # computed exactly like the ones of Gmsh (from the geometry)
+        shape = shape.copy()
+
+        map_geo = os.path.join(work, name + "_map.geo")
+        map_msh = os.path.join(work, name + "_map.msh")
+        map_txt = os.path.join(work, name + "_map.txt")
+
+        for f in (map_msh, map_txt):
+            if os.path.isfile(f):
+                os.remove(f)
+
+        txt = name + "_map.txt"
+
+        script = (
+            'SetFactory("OpenCASCADE");\n\n'
+            'Geometry.OCCFixDegenerated = 0;\n'
+            'Geometry.OCCFixSmallEdges = 0;\n'
+            'Geometry.OCCFixSmallFaces = 0;\n'
+            'Geometry.OCCSewFaces = 0;\n\n'
+            'v() = ShapeFromFile("%s");\n'
+            'Mesh.MshFileVersion = 2.2;\n'
+            'Mesh.Binary = 0;\n'
+            'Mesh.SaveAll = 1;\n'
+            'Mesh.MeshSizeMax = %.12g;\n'
+            'Printf("MAP") > "%s";\n'
+            'vv() = Volume{:};\n'
+            'For i In {0:#vv()-1}\n'
+            '  bb() = BoundingBox Volume{vv(i)};\n'
+            '  Printf("VBB %%.0f %%.12g %%.12g %%.12g %%.12g %%.12g %%.12g", '
+            'vv(i), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5)) >> "%s";\n'
+            'EndFor\n'
+            'ss() = Surface{:};\n'
+            'For i In {0:#ss()-1}\n'
+            '  bb() = BoundingBox Surface{ss(i)};\n'
+            '  Printf("SBB %%.0f %%.12g %%.12g %%.12g %%.12g %%.12g %%.12g", '
+            'ss(i), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5)) >> "%s";\n'
+            'EndFor\n'
+        ) % (brep_path, shape.BoundBox.DiagonalLength / 4.0, txt, txt, txt)
+
+        with open(map_geo, "w") as f:
+            f.write(script)
+
+        self.write_log("Mapping the entities with a local size to Gmsh "
+                       "tags (%d entities) ..." % len(want))
+
+        self.execute_command(
+            [GMSH, name + "_map.geo", "-2", "-format", "msh2",
+             "-o", name + "_map.msh"], work)
+
+        if not os.path.isfile(map_txt):
+            raise RuntimeError("Gmsh mapping run failed for " + name + ".")
+
+        gvol, gsurf = {}, {}
+
+        with open(map_txt, "r") as f:
+            for l in f:
+                p = l.split()
+                if len(p) == 8 and p[0] in ("VBB", "SBB"):
+                    (gvol if p[0] == "VBB" else gsurf)[int(float(p[1]))] = \
+                        tuple(float(x) for x in p[2:8])
+
+        centers = {}
+
+        if os.path.isfile(map_msh):
+            try:
+                centers = {g: (a, c) for g, (a, c, _p) in
+                           self.read_gmsh_surfaces(map_msh).items()}
+            except Exception:
+                centers = {}
+
+        diag = max(shape.BoundBox.DiagonalLength, 1e-9)
+        tol = max(1e-5 * diag, 10.0 * self.fuse_tol.value(), 1e-6)
+
+        def bb6(b):
+            return (b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax)
+
+        def candidates(item, table):
+            ref = bb6(item.BoundBox)
+            out = []
+            for g, gb in table.items():
+                d = max(abs(a - b) for a, b in zip(ref, gb))
+                if d <= tol:
+                    out.append((d, g))
+            out.sort()
+            return [g for _d, g in out]
+
+        mapped = {}
+        n_tie = 0
+        lost = []
+
+        for e in want:
+
+            ids = plan["tags"].get(e["name"], {})
+            res = {}
+
+            for dim, items, table in ((3, shape.Solids, gvol),
+                                      (2, shape.Faces, gsurf)):
+
+                for i in sorted(ids.get(dim, ())):
+
+                    QtWidgets.QApplication.processEvents()
+
+                    if self.cancelled:
+                        raise RuntimeError("Stopped by the user.")
+
+                    item = items[i - 1]
+                    cand = candidates(item, table)
+
+                    if not cand:
+                        lost.append("%s %s%d" % (
+                            e["name"], "Solid" if dim == 3 else "Face", i))
+                        continue
+
+                    if len(cand) > 1:
+                        n_tie += 1
+                        if dim == 2 and centers:
+                            c = item.CenterOfMass
+                            a0 = max(item.Area, 1e-300)
+                            scale = a0 ** 0.5
+
+                            def score(g):
+                                if g not in centers:
+                                    return 1e300
+                                a, cg = centers[g]
+                                return ((cg - c).Length / scale
+                                        + abs(a / a0 - 1.0))
+
+                            cand.sort(key=score)
+
+                    res.setdefault(dim, set()).add(cand[0])
+
+                    if facemap is not None:
+                        facemap[(dim, i)] = cand[0]
+
+            mapped[e["name"]] = res
+
+        if n_tie:
+            self.write_log("  %d item(s) had several Gmsh candidates with "
+                           "the same bounding box: the closest was used."
+                           % n_tie)
+
+        if lost:
+            self.write_log(
+                "WARNING: no Gmsh entity found for %s: their local size is "
+                "ignored." % short_list(lost))
+
+        for e in want:
+            parts = ["%s{%s}" % (PHYSICAL_KEYWORD[d], short_list(ids))
+                     for d, ids in sorted(mapped.get(e["name"], {}).items())]
+            self.write_log("  %-14s %s -> Gmsh %s" % (
+                e["name"], ("size %.6g" % e["size"]) if e.get("size", 0.0) > 0
+                else "periodic", "  ".join(parts) or "-"))
+
+        self.write_log("Mapping done.")
+
+        return mapped
+
+    def read_gmsh_surfaces(self, msh_file):
+        """{surface tag: (area, centroid, [node points])} of a msh2 file."""
+
+        with open(msh_file, "r") as f:
+            lines = [l.strip() for l in f]
+
+        i = lines.index("$Nodes")
+        n = int(lines[i + 1])
+        nodes = {}
+
+        for l in lines[i + 2:i + 2 + n]:
+            p = l.split()
+            nodes[int(p[0])] = App.Vector(
+                float(p[1]), float(p[2]), float(p[3]))
+
+        i = lines.index("$Elements")
+        m = int(lines[i + 1])
+        acc = {}
+
+        for l in lines[i + 2:i + 2 + m]:
+            p = [int(x) for x in l.split()]
+            if p[1] != 2:                      # 3-node triangle only
+                continue
+            nt = p[2]
+            stag = p[4] if nt >= 2 else p[3]
+            a, b, c = [nodes[k] for k in p[3 + nt:6 + nt]]
+            area = (b - a).cross(c - a).Length / 2.0
+            cen = (a + b + c) * (1.0 / 3.0)
+            s = acc.setdefault(stag, [0.0, App.Vector(0, 0, 0), {}])
+            s[0] += area
+            s[1] = s[1] + cen * area
+            for k in p[3 + nt:6 + nt]:
+                s[2][k] = nodes[k]
+
+        return {
+            g: (s[0], s[1] * (1.0 / max(s[0], 1e-300)), list(s[2].values()))
+            for g, s in acc.items()
+        }
+
+    # --------------------------------------------------------
+    # PERIODIC SIDE PLANES
+    # --------------------------------------------------------
+
+    def periodic_lines(self, shape, plan, pairs, facemap):
+        """'Periodic Surface' lines of the pairs of one group. Every pair
+        actually written is stored in self.periodic_done (node check)."""
+
+        axis_name = self.per_axis.currentText()
+        axis = PERIODIC_AXES[axis_name]
+        angle = self.per_angle.value()
+
+        faces = shape.Faces
+        diag = max(shape.BoundBox.DiagonalLength, 1e-9)
+        tol = max(1e-5 * diag, 10.0 * self.fuse_tol.value(), 1e-6)
+
+        out = ["// periodic side planes: slave mesh = rotated master mesh"]
+        slaves_used, masters_used = set(), set()
+
+        for slave, master in pairs:
+
+            sid = sorted(plan["tags"].get(slave, {}).get(2, ()))
+            mid = sorted(plan["tags"].get(master, {}).get(2, ()))
+
+            info = {}
+            for i in set(sid) | set(mid):
+                f = faces[i - 1]
+                c = f.CenterOfMass
+                info[i] = (f.Area, (c.x, c.y, c.z))
+
+            fp, used, free_s, free_m = pair_periodic_faces(
+                info, sid, mid, axis, angle, tol)
+
+            if not fp:
+                raise RuntimeError(
+                    "Periodic %s <- %s: no face of %s is a face of %s rotated "
+                    "by +/-%g deg about %s. Check the axis / angle (rotation "
+                    "about the %s axis through the origin)." % (
+                        slave, master, slave, master, angle, axis_name,
+                        axis_name))
+
+            self.write_log(
+                "Periodic %s <- %s: %d face pair(s), rotation %+g deg about "
+                "%s." % (slave, master, len(fp), used, axis_name))
+
+            for lst, who in ((free_s, slave), (free_m, master)):
+                if lst:
+                    self.write_log(
+                        "   WARNING: %d face(s) of %s have no partner (not "
+                        "periodic, e.g. end windings): %s" % (
+                            len(lst), who, "; ".join(
+                                "area %.4g at (%.2f, %.2f, %.2f)" % (
+                                    (info[i][0],) + info[i][1])
+                                for i in lst[:4])
+                            + (" ..." if len(lst) > 4 else "")))
+
+            R = rotation_matrix(axis, used)
+            aff = affine_text(R)
+            n = 0
+
+            for fs, fm in fp:
+
+                gs = facemap.get((2, fs))
+                gm = facemap.get((2, fm))
+
+                if gs is None or gm is None:
+                    self.write_log("   WARNING: no Gmsh surface for face "
+                                   "%d or %d: pair skipped." % (fs, fm))
+                    continue
+
+                if gs in slaves_used or gs in masters_used \
+                        or gm in slaves_used:
+                    self.write_log(
+                        "   WARNING: Gmsh surface %d / %d already used in "
+                        "another periodic pair (a surface cannot be slave "
+                        "twice, or slave and master): skipped." % (gs, gm))
+                    continue
+
+                slaves_used.add(gs)
+                masters_used.add(gm)
+
+                out.append("Periodic Surface{%d} = {%d} Affine{%s};"
+                           % (gs, gm, aff))
+                n += 1
+
+            if n:
+                self.periodic_done.append((slave, master, axis, used))
+
+        return out
+
+    # --------------------------------------------------------
+
+    def periodic_pairs(self):
+        """[(slave, master)] of the periodic table (complete rows only)."""
+
+        pairs = []
+
+        for r in range(self.per_table.rowCount()):
+            a = self.per_table.cellWidget(r, 0)
+            b = self.per_table.cellWidget(r, 1)
+            if a is None or b is None:
+                continue
+            s, m = a.currentText().strip(), b.currentText().strip()
+            if s and m and s != m:
+                pairs.append((s, m))
+
+        return pairs
+
+    # --------------------------------------------------------
+
+    def boundary_names_3d(self):
+        return sorted({e["name"] for e in self.entities
+                       if e["role"] == "Boundary" and e["dim"] == 2},
+                      key=natural_key)
+
+    # --------------------------------------------------------
+
+    def add_periodic_row(self, slave="", master=""):
+
+        names = [""] + self.boundary_names_3d()
+        r = self.per_table.rowCount()
+        self.per_table.insertRow(r)
+
+        for c, value in ((0, slave), (1, master)):
+
+            combo = QtWidgets.QComboBox()
+            combo.addItems(names)
+
+            if value and value not in names:
+                combo.addItem(value)            # entity deleted / renamed
+
+            combo.setCurrentText(value)
+            combo.currentIndexChanged.connect(
+                lambda _i: self.save_periodic())
+
+            self.per_table.setCellWidget(r, c, combo)
+
+    # --------------------------------------------------------
+
+    def remove_periodic_row(self):
+
+        r = self.per_table.currentRow()
+
+        if r < 0:
+            r = self.per_table.rowCount() - 1
+
+        if r >= 0:
+            self.per_table.removeRow(r)
+            self.save_periodic()
+
+    # --------------------------------------------------------
+
+    def fill_periodic_table(self):
+        """Rows from the ElmerPeriodic property of the boundary entities."""
+
+        self.per_loading = True
+
+        try:
+
+            self.per_table.setRowCount(0)
+
+            first = None
+
+            for e in self.entities:
+
+                o = e["obj"]
+
+                if e["role"] != "Boundary" or \
+                        PERIODIC_PROP not in o.PropertiesList:
+                    continue
+
+                try:
+                    d = json.loads(getattr(o, PERIODIC_PROP) or "{}")
+                except Exception:
+                    d = {}
+
+                if not d.get("master"):
+                    continue
+
+                self.add_periodic_row(e["name"], d["master"])
+
+                if first is None:
+                    first = d
+
+            if first is not None:
+                self.per_axis.setCurrentText(first.get("axis", "Z"))
+                self.per_angle.setValue(float(first.get("angle", 90.0)))
+
+        finally:
+
+            self.per_loading = False
+
+    # --------------------------------------------------------
+
+    def save_periodic(self):
+        """Saves the pairs in the slave entities (property ElmerPeriodic)."""
+
+        if getattr(self, "per_loading", False) or not self.entities:
+            return
+
+        pairs = dict(self.periodic_pairs())
+
+        for e in self.entities:
+
+            if e["role"] != "Boundary":
+                continue
+
+            o = e["obj"]
+
+            value = ""
+
+            if e["name"] in pairs:
+                value = json.dumps({
+                    "master": pairs[e["name"]],
+                    "axis": self.per_axis.currentText(),
+                    "angle": self.per_angle.value()})
+
+            try:
+                if PERIODIC_PROP not in o.PropertiesList:
+                    if not value:
+                        continue
+                    o.addProperty(
+                        "App::PropertyString", PERIODIC_PROP, "Elmer",
+                        "Periodic side plane: master boundary, axis, angle")
+                setattr(o, PERIODIC_PROP, value)
+            except Exception as ex:
+                self.write_log("WARNING: could not save the periodic pair: "
+                               "%s" % ex)
+
+    # --------------------------------------------------------
+
+    def check_periodic_pairs(self, names):
+        """Before meshing: both boundaries of a pair in the same ticked
+        3D group. Raises PlanError."""
+
+        pairs = self.periodic_pairs()
+
+        if not pairs:
+            return
+
+        where = {}
+
+        for g in names:
+            for e in self.groups[g]["boundaries"]:
+                where[e["name"]] = (g, self.groups[g]["dim"])
+
+        errors = []
+
+        for s, m in pairs:
+
+            if s not in where and m not in where:
+                self.write_log("WARNING: periodic pair %s <- %s: not in the "
+                               "ticked groups, ignored." % (s, m))
+                continue
+
+            if s not in where or m not in where or \
+                    where[s][0] != where[m][0]:
+                errors.append(
+                    "%s (%s) and %s (%s)" % (
+                        s, where.get(s, ("not ticked",))[0],
+                        m, where.get(m, ("not ticked",))[0]))
+                continue
+
+            if where[s][1] != 3:
+                self.write_log("WARNING: periodic pair %s <- %s: periodic "
+                               "side planes are for 3D only, ignored."
+                               % (s, m))
+
+        if errors:
+            raise PlanError(
+                "Periodic side planes: the two boundaries of a pair must be "
+                "in the SAME mesh group (one Gmsh run):\n   "
+                + "\n   ".join(errors))
+
+    # --------------------------------------------------------
+    # MESH ONE GROUP  (gmsh + ElmerGrid 14 2)
+    # --------------------------------------------------------
+
+    def mesh_group(self, group, plan, name, work, tag):
+        """Returns (next free tag, [entity names], dim)."""
+
+        brep_file = os.path.join(work, name + ".brep")
+        geo_file = os.path.join(work, name + ".geo")
+        msh_file = os.path.join(work, name + ".msh")
+        elmer_dir = os.path.join(work, name)
+
+        if os.path.isfile(msh_file):
+            os.remove(msh_file)
+
+        if os.path.isdir(elmer_dir):
+            shutil.rmtree(elmer_dir)
+
+        entities = group["bodies"] + group["boundaries"]
+
+        self.write_log("")
+        self.write_log("-" * 60)
+        self.write_log("GROUP: %s -> %s" % (group_name(group), name))
+        self.write_log("-" * 60)
+
+        if plan.get("brep"):
+            shutil.copyfile(plan["brep"], brep_file)
+        else:
+            plan["shape"].exportBrep(brep_file)
+
+        dim = group["dim"]
+
+        def plan_shape():
+            # the fused shape is made in the separate process: it is read
+            # from its BREP file only when it is needed here
+            if plan.get("shape") is None:
+                plan["shape"] = Part.read(brep_file)
+            return plan["shape"]
+
+        entity_tags = None
+        size_tags = None
+        has_size = any(e.get("size", 0.0) > 0 for e in entities)
+
+        if dim == 3:
+
+            bnames = {e["name"] for e in group["boundaries"]}
+            per = [pr for pr in self.periodic_pairs()
+                   if pr[0] in bnames and pr[1] in bnames]
+            facemap = {}
+
+            if has_size or per:
+                try:
+                    size_tags = self.map_3d_tags(
+                        plan_shape(), entities, plan, name, work,
+                        brep_file.replace("\\", "/").replace('"', '\\"'),
+                        extra={n for pr in per for n in pr},
+                        facemap=facemap)
+                except Exception as ex:
+                    if per:
+                        raise RuntimeError(
+                            "Periodic side planes: the Gmsh surfaces of %s "
+                            "could not be found:\n%s" % (name, ex))
+                    size_tags = None
+                    self.write_log(
+                        "WARNING: local element sizes ignored for %s "
+                        "(the meshing goes on with the global size):\n%s"
+                        % (name, ex))
+
+            # named groups are set after meshing, by geometry
+            entity_tags = {}
+
+            for e in entities:
+                entity_tags[e["name"]] = (3 if e["role"] == "Body" else 2, tag)
+                tag += 1
+
+            bb_txt = name + "_bb.txt"
+            bb_file = os.path.join(work, bb_txt)
+            if os.path.isfile(bb_file):
+                os.remove(bb_file)
+
+            lines = [
+                'Physical Volume("%s", %d) = Volume{:};' % ALL_GROUP[3],
+                'Physical Surface("%s", %d) = Surface{:};' % ALL_GROUP[2],
+                '',
+                '// bounding boxes, used to name the volumes / surfaces',
+                'Printf("BB") > "%s";' % bb_txt,
+                'vv() = Volume{:};',
+                'For i In {0:#vv()-1}',
+                '  bb() = BoundingBox Volume{vv(i)};',
+                '  Printf("3 %%.0f %%.12g %%.12g %%.12g %%.12g %%.12g %%.12g",'
+                ' vv(i), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5)) >> "%s";'
+                % bb_txt,
+                'EndFor',
+                'ss() = Surface{:};',
+                'For i In {0:#ss()-1}',
+                '  bb() = BoundingBox Surface{ss(i)};',
+                '  Printf("2 %%.0f %%.12g %%.12g %%.12g %%.12g %%.12g %%.12g",'
+                ' ss(i), bb(0), bb(1), bb(2), bb(3), bb(4), bb(5)) >> "%s";'
+                % bb_txt,
+                'EndFor',
+            ]
+
+            if per:
+                lines += [""] + self.periodic_lines(
+                    plan_shape(), plan, per, facemap)
+
+        else:
+
+            brep_path = brep_file.replace("\\", "/").replace('"', '\\"')
+
+            mapped = self.map_2d_tags(
+                plan_shape(), entities, plan, name, work, brep_path)
+
+            lines, tag = physical_lines(entities, {"tags": mapped}, tag)
+
+            size_tags = mapped
+
+        for line in lines[:12]:
+            self.write_log("   " + line)
+
+        if len(lines) > 12:
+            self.write_log("   ... (%d physical groups)" % len(lines))
+
+        # no automatic healing: it can merge / remove small edges
+        fix = False
+
+        size_lines = []
+        g_min = self.mesh_min.value()
+        g_max = self.mesh_max.value()
+
+        if has_size and size_tags:
+
+            size_lines, s_min, s_max = size_field_lines(entities, size_tags)
+
+            if size_lines:
+                g_min = min(g_min, s_min)
+                g_max = max(g_max, s_max)
+                self.write_log("Local element sizes:")
+                for e in entities:
+                    if e.get("size", 0.0) > 0:
+                        self.write_log("   %-14s %.6g mm" % (
+                            e["name"], e["size"]))
+
+        script = geo_script(
+            brep_file.replace("\\", "/").replace('"', '\\"'),
+            g_min, g_max, dim, fix, lines, size_lines
+        )
+
+        with open(geo_file, "w") as f:
+            f.write(script)
+
+        self.write_log("Generating the %dD Gmsh mesh ..." % dim)
+
+        self.execute_command(
+            [GMSH, name + ".geo", "-%d" % dim, "-format", "msh2",
+             "-o", name + ".msh"],
+            work
+        )
+
+        if not os.path.isfile(msh_file):
+            raise RuntimeError("Gmsh did not produce %s.msh." % name)
+
+        if entity_tags is not None:
+
+            self.write_log(
+                "Naming the Gmsh volumes / surfaces by geometry (bounding "
+                "box, then center and size of the FreeCAD solids / faces):")
+
+            for line in remap_named_groups(
+                    msh_file, plan, entities, entity_tags,
+                    os.path.join(work, name + "_bb.txt"),
+                    self.fuse_tol.value()):
+                self.write_log(line)
+
+        # every named entity must have elements
+        try:
+
+            counts, missing = check_physical_groups(
+                msh_file, [e["name"] for e in entities]
+            )
+
+            if missing:
+                self.write_log(
+                    "WARNING: no mesh elements for: %s  (the numbering of "
+                    "the geometry may differ from the one of Gmsh: run "
+                    "'Check geometry' in the Entities macro)"
+                    % ", ".join(missing)
+                )
+            else:
+                self.write_log(
+                    "All %d named entities have elements." % len(entities)
+                )
+
+        except Exception as e:
+
+            self.write_log("(group check skipped: %s)" % e)
+
+        self.write_log("Converting %s.msh to Elmer format ..." % name)
+
+        command = [ELMERGRID, "14", "2", name + ".msh"]
+
+        if dim == 2:
+            command.append("-2d")
+
+        command += ["-autoclean", "-names"]
+
+        self.execute_command(command, work)
+
+        if not os.path.isdir(elmer_dir):
+            raise RuntimeError("ElmerGrid did not produce the folder " + name)
+
+        return tag
+
+    # --------------------------------------------------------
+    # PREVIEW IN FREECAD
+    # --------------------------------------------------------
+
+    def read_names(self, elmer_dir):
+
+        bodies = {}
+        boundaries = {}
+
+        names_file = os.path.join(elmer_dir, "mesh.names")
+
+        if not os.path.isfile(names_file):
+            return bodies, boundaries
+
+        section = None
+
+        with open(names_file, "r") as f:
+
+            for line in f:
+
+                s = line.strip()
+
+                if s.startswith("!"):
+
+                    low = s.lower()
+
+                    if "bod" in low:
+                        section = "body"
+                    elif "bound" in low:
+                        section = "boundary"
+
+                    continue
+
+                m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+
+                if not m:
+                    continue
+
+                if section == "body":
+                    bodies[int(m.group(2))] = m.group(1)
+                elif section == "boundary":
+                    boundaries[int(m.group(2))] = m.group(1)
+
+        return bodies, boundaries
+
+    # --------------------------------------------------------
+
+    def clear_preview(self, doc):
+
+        grp = doc.getObject(PREVIEW_GROUP)
+
+        if grp is None:
+            return
+
+        for o in list(grp.Group):
+            doc.removeObject(o.Name)
+
+        doc.removeObject(grp.Name)
+
+    # --------------------------------------------------------
+
+    def show_mesh_preview(self, elmer_dir, hide_objects, dim):
+        """
+        Draws the mesh in FreeCAD. Low memory: the files are read line by
+        line, only the open faces of the tetrahedra are kept, and only the
+        nodes that are drawn are loaded.
+        """
+
+        import Mesh
+
+        doc = App.ActiveDocument
+
+        if doc is None:
+            return
+
+        n_facets = [0]
+        truncated = [False]
+
+        def room(n=1):
+            if n_facets[0] + n > MAX_PREVIEW_FACETS:
+                truncated[0] = True
+                return False
+            n_facets[0] += n
+            return True
+
+        # body triangles: {body: dict of triangles (keys)}
+        body_tris = {}
+
+        if dim == 2:
+
+            with open(os.path.join(elmer_dir, "mesh.elements"), "r") as f:
+
+                for line in f:
+
+                    p = line.split()
+
+                    if len(p) < 6:
+                        continue
+
+                    body = int(p[1])
+                    etype = int(p[2])
+
+                    tris = body_tris.setdefault(body, {})
+
+                    if etype in (303, 306):
+                        if room():
+                            tris[(int(p[3]), int(p[4]), int(p[5]))] = None
+                    elif etype in (404, 408, 409) and len(p) >= 7:
+                        if room(2):
+                            a, b, c, d = (int(p[3]), int(p[4]), int(p[5]),
+                                          int(p[6]))
+                            tris[(a, b, c)] = None
+                            tris[(a, c, d)] = None
+
+        if dim == 3:
+
+            try:
+                header = read_mesh_header(elmer_dir)
+            except Exception:
+                header = {"types": {}}
+
+            n_tets = sum(
+                n for t, n in header["types"].items() if t in (504, 510)
+            )
+
+            other = {
+                t: n for t, n in header["types"].items()
+                if t in (605, 706, 808, 820)
+            }
+
+            if other:
+                self.write_log(
+                    "Preview: elements other than tetrahedra are not "
+                    "drawn (%s)." % ", ".join(
+                        "%d %s" % (n, ELEMENT_NAMES[t])
+                        for t, n in other.items())
+                )
+
+            if n_tets > MAX_PREVIEW_TETS:
+
+                self.write_log(
+                    "Preview: %d tetrahedra are too many to draw the body "
+                    "surfaces (limit %d): only the named boundaries are "
+                    "shown." % (n_tets, MAX_PREVIEW_TETS)
+                )
+
+            else:
+
+                with open(os.path.join(elmer_dir, "mesh.elements"),
+                          "r") as f:
+
+                    for line in f:
+
+                        p = line.split()
+
+                        if len(p) < 7 or int(p[2]) not in (504, 510):
+                            continue
+
+                        add_tet_faces(
+                            body_tris.setdefault(int(p[1]), {}),
+                            int(p[3]), int(p[4]), int(p[5]), int(p[6]))
+
+                # facet budget for the bodies
+                for body in sorted(body_tris):
+                    if not room(len(body_tris[body])):
+                        body_tris[body] = {}
+
+        # boundary elements: segments (2D) or triangles (3D)
+        bnd_lines = {}
+        bnd_tris = {}
+
+        bnd_file = os.path.join(elmer_dir, "mesh.boundary")
+
+        if os.path.isfile(bnd_file):
+
+            with open(bnd_file, "r") as f:
+
+                for line in f:
+
+                    p = line.split()
+
+                    if len(p) < 7:
+                        continue
+
+                    bid = int(p[1])
+                    etype = int(p[4])
+
+                    if etype in (202, 203):
+
+                        bnd_lines.setdefault(bid, []).append(
+                            (int(p[5]), int(p[6]))
+                        )
+
+                    elif etype in (303, 306) and len(p) >= 8:
+
+                        if room():
+                            bnd_tris.setdefault(bid, []).append(
+                                (int(p[5]), int(p[6]), int(p[7]))
+                            )
+
+                    elif etype in (404, 408, 409) and len(p) >= 9:
+
+                        if room(2):
+                            a, b, c, d = (int(p[5]), int(p[6]), int(p[7]),
+                                          int(p[8]))
+                            bnd_tris.setdefault(bid, []).extend(
+                                [(a, b, c), (a, c, d)]
+                            )
+
+        if truncated[0]:
+            self.write_log(
+                "Preview: more than %d triangles, part of the mesh is not "
+                "drawn (the mesh files are complete)." % MAX_PREVIEW_FACETS
+            )
+
+        # only the nodes that are drawn
+        needed = set()
+
+        for tris in body_tris.values():
+            for t in tris:
+                needed.update(t)
+
+        for tris in bnd_tris.values():
+            for t in tris:
+                needed.update(t)
+
+        for segs in bnd_lines.values():
+            for s in segs:
+                needed.update(s)
+
+        nodes = {}
+
+        with open(os.path.join(elmer_dir, "mesh.nodes"), "r") as f:
+
+            for line in f:
+
+                p = line.split()
+
+                if len(p) >= 5:
+                    i = int(p[0])
+                    if i in needed:
+                        nodes[i] = App.Vector(
+                            float(p[2]), float(p[3]), float(p[4])
+                        )
+
+        needed = None
+
+        body_names, bnd_names = self.read_names(elmer_dir)
+
+        # no undo copies of the preview meshes
+        old_undo = doc.UndoMode
+        doc.UndoMode = 0
+
+        try:
+
+            self.clear_preview(doc)
+
+            grp = doc.addObject("App::DocumentObjectGroup", PREVIEW_GROUP)
+            grp.Label = "Elmer Mesh Preview"
+
+            for k, bid in enumerate(sorted(body_tris)):
+
+                tris = body_tris[bid]
+
+                if not tris:
+                    continue
+
+                mesh = Mesh.Mesh()
+
+                for a, b, c in tris:
+                    if a in nodes and b in nodes and c in nodes:
+                        mesh.addFacet(nodes[a], nodes[b], nodes[c])
+
+                body_tris[bid] = None
+
+                feat = doc.addObject("Mesh::Feature", "ElmerBody")
+                feat.Mesh = mesh
+                feat.Label = "Body_" + body_names.get(bid, str(bid))
+
+                grp.addObject(feat)
+
+                try:
+                    vo = feat.ViewObject
+                    vo.ShapeColor = COLORS[k % len(COLORS)]
+                    vo.DisplayMode = "Flat Lines"
+                    vo.LineColor = (0.0, 0.0, 0.0)
+                except Exception:
+                    pass
+
+            # 3D boundaries: triangles
+            for k, bid in enumerate(sorted(bnd_tris)):
+
+                mesh = Mesh.Mesh()
+
+                for a, b, c in bnd_tris[bid]:
+                    if a in nodes and b in nodes and c in nodes:
+                        mesh.addFacet(nodes[a], nodes[b], nodes[c])
+
+                bnd_tris[bid] = None
+
+                feat = doc.addObject("Mesh::Feature", "ElmerBoundary")
+                feat.Mesh = mesh
+                feat.Label = "Boundary_" + bnd_names.get(bid, str(bid))
+
+                grp.addObject(feat)
+
+                try:
+                    vo = feat.ViewObject
+                    vo.ShapeColor = BOUNDARY_COLORS[k % len(BOUNDARY_COLORS)]
+                    vo.DisplayMode = "Flat Lines"
+                    vo.LineColor = (0.0, 0.0, 0.0)
+                except Exception:
+                    pass
+
+            # 2D boundaries: lines
+            for k, bid in enumerate(sorted(bnd_lines)):
+
+                edges = []
+
+                for a, b in bnd_lines[bid]:
+                    if a in nodes and b in nodes:
+                        edges.append(Part.makeLine(nodes[a], nodes[b]))
+
+                if not edges:
+                    continue
+
+                feat = doc.addObject("Part::Feature", "ElmerBoundary")
+                feat.Shape = Part.makeCompound(edges)
+                feat.Label = "Boundary_" + bnd_names.get(bid, str(bid))
+
+                grp.addObject(feat)
+
+                try:
+                    vo = feat.ViewObject
+                    vo.LineColor = BOUNDARY_COLORS[k % len(BOUNDARY_COLORS)]
+                    vo.LineWidth = 4.0
+                except Exception:
+                    pass
+
+            # hide the CAD geometry, otherwise it covers the mesh
+            for o in hide_objects:
+                try:
+                    o.Visibility = False
+                except Exception:
+                    pass
+
+            doc.recompute()
+
+        finally:
+
+            doc.UndoMode = old_undo
+
+        try:
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception:
+            pass
+
+        self.write_log(
+            "Mesh preview created (group 'Elmer Mesh Preview'): %d bodies, "
+            "%d named boundaries, %d triangles." % (
+                len(body_tris), len(bnd_lines) + len(bnd_tris), n_facets[0])
+        )
+
+    # --------------------------------------------------------
+    # GENERATE MESH
+    # --------------------------------------------------------
+
+    def confirm_size(self, plans, names, dim):
+        """
+        Rough number of elements from the volume (3D) or area (2D) of the
+        shapes and the element sizes. Asks for a confirmation when it is
+        large. Returns False to cancel.
+        """
+
+        amount = 0.0
+
+        for n in names:
+            try:
+                amount += plans[n]["amount"]
+            except Exception:
+                return True
+
+        hmax = max(self.mesh_max.value(), 1e-9)
+        hmin = max(self.mesh_min.value(), 1e-9)
+
+        # regular tetrahedron: 0.1179 h^3, equilateral triangle: 0.433 h^2
+        if dim == 3:
+            low = amount / (0.1179 * hmax ** 3)
+            high = amount / (0.1179 * hmin ** 3)
+        else:
+            low = amount / (0.433 * hmax ** 2)
+            high = amount / (0.433 * hmin ** 2)
+
+        kind = "tetrahedra" if dim == 3 else "triangles"
+
+        self.write_log(
+            "Size estimate: %s %.4g, about %.3g %s at the maximum size "
+            "(up to %.3g if everything were at the minimum size)."
+            % ("volume" if dim == 3 else "area", amount, low, kind, high)
+        )
+
+        if low < WARN_ELEMENTS[dim]:
+            return True
+
+        reply = QtWidgets.QMessageBox.warning(
+            self, "Large mesh",
+            "The mesh will have AT LEAST about %.3g %s (all at the maximum "
+            "size %.3g; smaller elements near small details add more).\n\n"
+            "Such a mesh can need many GB of RAM in Gmsh and ElmerGrid. "
+            "Gmsh runs with a limit of %.1f GB (0 = none).\n\n"
+            "Mesh anyway?" % (low, kind, hmax, self.ram_limit.value()),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No
+        )
+
+        return reply == QtWidgets.QMessageBox.Yes
+
+    # --------------------------------------------------------
+
+    def set_running(self, running):
+
+        self.generate_button.setEnabled(not running)
+        self.plan_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+
+    # --------------------------------------------------------
+
+    def generate_mesh(self):
+
+        self.programs_changed()
+
+        self.cancelled = False
+
+        self.set_running(True)
+
+        try:
+
+            self.work_dir()          # opens the log file first
+
+            self.refresh_groups(split=True)
+
+            if not self.groups:
+                raise PlanError(
+                    "No mesh group: create entities with ElmerEntities "
+                    "(at least one body) - see the log above."
+                )
+
+            names = self.checked_groups()
+
+            if not names:
+                raise PlanError("No mesh group is ticked.")
+
+            if not os.path.isfile(GMSH):
+                raise PlanError("Gmsh not found: " + GMSH)
+
+            if not os.path.isfile(ELMERGRID):
+                raise PlanError("ElmerGrid not found: " + ELMERGRID)
+
+            if self.mesh_min.value() > self.mesh_max.value():
+                raise PlanError(
+                    "Minimum mesh size must not exceed maximum."
+                )
+
+            dims = {self.groups[n]["dim"] for n in names}
+
+            if len(dims) > 1:
+                raise PlanError(
+                    "The groups have different dimensions (2D and 3D): "
+                    "mesh them in separate runs."
+                )
+
+            dim = dims.pop()
+
+            self.write_log("=" * 60)
+            self.write_log(
+                "ELMER MESH  %s  (%dD, %d group(s))" % (
+                    datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    dim, len(names))
+            )
+
+            for p in entity_problems(self.entities):
+                self.write_log("WARNING: " + p)
+
+            work = self.work_dir()
+
+            self.check_periodic_pairs(names)
+            self.periodic_done = []
+
+            plans = self.make_plans(names, work)
+
+            if not self.confirm_size(plans, names, dim):
+                raise RuntimeError("Cancelled: mesh too large.")
+
+            final_dir = os.path.join(work, "im")
+
+            if os.path.isdir(final_dir):
+                shutil.rmtree(final_dir)
+
+            for old in os.listdir(work):
+                if re.match(r"im_united_\d+$", old):
+                    shutil.rmtree(os.path.join(work, old))
+
+            multi = len(names) > 1
+
+            if multi:
+                self.write_log(
+                    "WARNING: %d mesh groups are meshed separately and "
+                    "united with ElmerGrid -unite. The nodes of faces shared "
+                    "by bodies of different groups are NOT merged: those "
+                    "bodies will be disconnected (no field passes between "
+                    "them). Put touching bodies in the SAME mesh group."
+                    % len(names)
+                )
+
+            tag = 1
+            mesh_names = []
+
+            for gname in names:
+
+                name = "im_" + sanitize(gname) if multi else "im"
+
+                tag = self.mesh_group(
+                    self.groups[gname], plans[gname], name, work, tag
+                )
+
+                mesh_names.append(name)
+
+            # unite
+            if multi:
+
+                self.write_log("")
+                self.write_log("=" * 60)
+                self.write_log("UNITING MESHES")
+
+                current = mesh_names[0]
+
+                for k in range(1, len(mesh_names)):
+
+                    out = "im" if k == len(mesh_names) - 1 \
+                        else "im_united_%d" % k
+
+                    self.execute_command(
+                        [ELMERGRID, "2", "2", current, "-in", mesh_names[k],
+                         "-unite", "-autoclean", "-names", "-out", out],
+                        work
+                    )
+
+                    current = out
+
+                for old in os.listdir(work):
+                    if re.match(r"im_united_\d+$", old):
+                        shutil.rmtree(os.path.join(work, old))
+
+            # report
+            plan_info = {
+                "dimension": dim,
+                "groups": {
+                    g: {
+                        "method": plans[g]["mode"],
+                        "entities": {
+                            e: {str(d): sorted(i) for d, i in t.items() if i}
+                            for e, t in plans[g]["tags"].items()
+                        },
+                    } for g in names
+                },
+            }
+
+            with open(os.path.join(work, "mesh_plan.json"), "w") as f:
+                json.dump(plan_info, f, indent=2)
+
+            names_file = os.path.join(final_dir, "mesh.names")
+
+            self.write_log("")
+            self.write_log("=" * 60)
+            self.write_log("MESH GENERATION FINISHED")
+
+            if os.path.isfile(names_file):
+
+                self.write_log("SUCCESS: mesh.names generated.")
+
+                with open(names_file, "r") as f:
+                    self.write_log(f.read())
+
+            else:
+
+                self.write_log("WARNING: mesh.names was not generated.")
+
+            for sif in (os.path.join(final_dir, "entities.sif"),
+                        os.path.join(work, "entities.sif")):
+
+                if os.path.isfile(sif):
+
+                    self.write_log("entities.sif: " + sif)
+
+                    with open(sif, "r") as f:
+                        self.write_log(f.read())
+
+                    break
+
+            self.write_log("Elmer mesh directory: " + final_dir)
+
+            made = ""
+
+            try:
+
+                header = read_mesh_header(final_dir)
+
+                made = describe_mesh(header)
+
+                self.write_log("")
+                self.write_log(made)
+
+                n_pieces, body_piece = mesh_connectivity(final_dir)
+
+                if n_pieces > 1:
+                    self.write_log(
+                        "WARNING: the mesh is made of %d DISCONNECTED pieces "
+                        "(body -> piece: %s). Bodies that touch in the "
+                        "geometry do not share nodes: the solver will not "
+                        "couple them. Put them in the same mesh group."
+                        % (n_pieces, ", ".join(
+                            "%d->%d" % kv for kv in sorted(body_piece.items())))
+                    )
+                else:
+                    self.write_log(
+                        "Connectivity OK: all bodies form one conformal mesh."
+                    )
+
+                try:
+                    self.write_log(
+                        "Boundaries -> bodies they touch (check that every "
+                        "name is on the body you meant):")
+                    for line in boundary_report(final_dir):
+                        self.write_log(line)
+                except Exception as e:
+                    self.write_log("(boundary report skipped: %s)" % e)
+
+                for slave, master, axis, angle in self.periodic_done:
+                    try:
+                        self.write_log(periodic_node_check(
+                            final_dir, slave, master, axis, angle))
+                    except Exception as e:
+                        self.write_log("(periodic check skipped: %s)" % e)
+
+                if mesh_dimension(header) != dim:
+
+                    self.write_log(
+                        "WARNING: the entities are %dD but the Elmer mesh "
+                        "is %dD." % (dim, mesh_dimension(header))
+                    )
+
+            except Exception as e:
+
+                self.write_log("(mesh.header could not be read: %s)" % e)
+
+            if made:
+                self.update_kind_label(made)
+
+            if self.preview_check.isChecked():
+
+                try:
+
+                    hide = []
+
+                    for gname in names:
+                        for e in (self.groups[gname]["bodies"]
+                                  + self.groups[gname]["boundaries"]):
+                            hide.append(e["base"])
+
+                    self.show_mesh_preview(final_dir, hide, dim)
+
+                except Exception as e:
+
+                    self.write_log("Mesh preview failed: " + str(e))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Mesh Generator",
+                "Mesh generation finished.\n\nOutput:\n" + final_dir
+            )
+
+        except (PlanError, RuntimeError) as e:
+
+            self.write_log("")
+            self.write_log("ERROR:")
+            self.write_log(str(e))
+
+            if not self.cancelled:
+                QtWidgets.QMessageBox.critical(
+                    self, "Mesh Generator Error", str(e)
+                )
+
+        except Exception as e:
+
+            self.write_log("")
+            self.write_log("UNEXPECTED ERROR: %s" % e)
+
+            QtWidgets.QMessageBox.critical(
+                self, "Mesh Generator Error", "Unexpected error: %s" % e
+            )
+
+        finally:
+
+            self.set_running(False)
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        if self.proc is not None:
+            self.proc.kill()
+
+        super().closeEvent(event)
+
+
+def group_name(group):
+    return (group["bodies"] + group["boundaries"])[0]["group"]
+
+
+# ------------------------------------------------------------
+# RUN  (non-modal)
+# ------------------------------------------------------------
+
+try:
+    Gui._elmer_mesh_dialog.close()
+except Exception:
+    pass
+
+Gui._elmer_mesh_dialog = ElmerMeshGenerator(Gui.getMainWindow())
+Gui._elmer_mesh_dialog.show()

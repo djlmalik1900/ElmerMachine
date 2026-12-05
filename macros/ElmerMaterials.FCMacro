@@ -1,0 +1,1696 @@
+# -*- coding: utf-8 -*-
+# ElmerMaterials.FCMacro
+#
+# Material manager for Elmer FEM:
+#   * a library (copper, aluminium, air, iron linear / BH curve, NdFeB ...)
+#     with editable properties, plus your own materials
+#   * iron: linear (fixed permeability) or non-linear (BH curve)
+#   * permanent magnets: Br and mur (direction is set later, in the
+#     Body Force of the magnet)
+#   * core loss coefficients (stored for the losses tab)
+#   * assignment of materials to Surface entities (ElmerEntities macro)
+#   * one file per material in <project>/materials/, ready to be included
+#     in the sif file, plus materials.json (properties + assignments)
+#
+# Materials live in the FreeCAD tree under "Elmer Materials" and are
+# saved with the document.
+
+import json
+import math
+import os
+import re
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerMaterials"
+
+MARKER_PROP = "ElmerMaterialType"       # also holds the behaviour
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+USER_LIBRARY = os.path.join(
+    App.getUserAppDataDir(), "ElmerMaterialLibrary.json"
+)
+
+MU0 = 4e-7 * math.pi
+
+BEHAVIOURS = ["Linear", "BH curve", "Permanent magnet"]
+
+
+# ------------------------------------------------------------
+# MATERIAL DATA
+# ------------------------------------------------------------
+
+def new_material(name="NewMaterial", category="Custom",
+                 behaviour="Linear", **kw):
+
+    d = {
+        "name": name,
+        "category": category,
+        "behaviour": behaviour,
+        "conductivity": 0.0,        # S/m
+        "mur": 1.0,
+        "eps": 1.0,
+        "density": 0.0,             # kg/m3
+        "br": 0.0,                  # T
+        "bh": [],                   # [[B, H], ...]
+        "extra": "",
+        "kh": 0.0, "ke": 0.0, "ka": 0.0,
+        "alpha": 1.0, "beta": 2.0,
+        "thickness": 0.0,           # mm
+        "stack": 1.0,
+        "fmax": 10000.0,            # Hz, end of the loss coefficient tables
+    }
+
+    d.update(kw)
+
+    return d
+
+
+EXAMPLE_BH = [
+    [0, 0], [0.10, 74.7], [0.20, 97.5], [0.30, 110], [0.40, 120],
+    [0.50, 130], [0.60, 140], [0.70, 150], [0.80, 162], [0.90, 175],
+    [1.00, 190], [1.10, 208], [1.20, 227], [1.30, 265], [1.40, 366],
+    [1.50, 633], [1.60, 1490], [1.70, 3670], [1.80, 7420],
+    [1.90, 13000], [2.0, 21000], [2.1, 34000], [2.2, 55000],
+    [2.3, 88000], [2.4, 140000], [2.5, 220000], [2.6, 349000],
+    [2.7, 550000], [2.8, 860000], [2.9, 1350000], [3.0, 2200000],
+    [4.0, 60000000],
+]
+
+BUILTIN = [
+    new_material("Air", "Air", conductivity=0.0, mur=1.0, eps=1.0,
+                 density=1.2),
+    new_material("Copper", "Conductor", conductivity=5.8e7, mur=1.0,
+                 density=8960.0),
+    new_material("Aluminium", "Conductor", conductivity=3.5e7, mur=1.0,
+                 density=2700.0),
+    new_material("Iron_linear", "Iron", conductivity=0.0, mur=2000.0,
+                 density=7650.0),
+    new_material("Iron_BH", "Iron", behaviour="BH curve",
+                 conductivity=0.0, density=7650.0, bh=EXAMPLE_BH,
+                 kh=0.0, ke=0.0, ka=0.0, alpha=1.0, beta=2.0,
+                 thickness=0.5, stack=0.97),
+    new_material("NdFeB", "Magnet", behaviour="Permanent magnet",
+                 conductivity=6.25e5, mur=1.05, br=1.2,
+                 density=7500.0),
+]
+
+
+def load_library():
+    """Built-in materials + the user library (user wins on same name)."""
+
+    lib = {}
+    user = set()
+
+    for m in BUILTIN:
+        d = new_material()
+        d.update(m)
+        lib[d["name"]] = d
+
+    try:
+        if os.path.isfile(USER_LIBRARY):
+            with open(USER_LIBRARY, "r") as f:
+                for m in json.load(f):
+                    d = new_material()
+                    d.update(m)
+                    lib[d["name"]] = d
+                    user.add(d["name"])
+    except Exception:
+        pass
+
+    return lib, user
+
+
+def save_to_user_library(d):
+
+    items = []
+
+    try:
+        if os.path.isfile(USER_LIBRARY):
+            with open(USER_LIBRARY, "r") as f:
+                items = json.load(f)
+    except Exception:
+        items = []
+
+    items = [m for m in items if m.get("name") != d["name"]]
+
+    clean = dict(d)
+    items.append(clean)
+
+    with open(USER_LIBRARY, "w") as f:
+        json.dump(items, f, indent=2)
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def fmt(v):
+    return "%.10g" % v
+
+
+def parse_pairs(text):
+    """Read 'B H' pairs from pasted text (space, tab, comma, ;)."""
+
+    pts = []
+
+    for line in text.splitlines():
+
+        line = line.split("!")[0].strip()
+
+        if not line:
+            continue
+
+        parts = [p for p in re.split(r"[\s,;]+", line) if p]
+
+        if len(parts) < 2:
+            continue
+
+        try:
+            pts.append([float(parts[0]), float(parts[1])])
+        except ValueError:
+            continue
+
+    return pts
+
+
+def bh_to_text(pts):
+    return "\n".join("%s %s" % (fmt(b), fmt(h)) for b, h in pts)
+
+
+def check_bh(pts):
+    """Return (ok, message)."""
+
+    if len(pts) < 2:
+        return False, "At least 2 points are needed."
+
+    for i in range(1, len(pts)):
+
+        if pts[i][0] <= pts[i - 1][0]:
+            return False, "B must increase strictly (row %d)." % (i + 1)
+
+        if pts[i][1] <= pts[i - 1][1]:
+            return False, "H must increase strictly (row %d)." % (i + 1)
+
+    msg = "OK: %d points, B up to %g T." % (len(pts), pts[-1][0])
+
+    if pts[0][0] != 0 or pts[0][1] != 0:
+        msg += "  (Warning: the curve should start at 0  0.)"
+
+    return True, msg
+
+
+# ------------------------------------------------------------
+# SIF TEXT
+# ------------------------------------------------------------
+
+def material_text(d):
+    """Property lines of an Elmer Material section."""
+
+    L = []
+
+    L.append("  ! %s  [%s, %s]" % (d["name"], d["category"],
+                                   d["behaviour"]))
+
+    L.append("  Electric Conductivity = Real " + fmt(d["conductivity"]))
+    L.append("  Relative Permittivity = Real " + fmt(d["eps"]))
+
+    if d["density"] > 0:
+        L.append("  Density = Real " + fmt(d["density"]))
+
+    beh = d["behaviour"]
+
+    if beh == "BH curve":
+
+        L.append("  ! (name is H-B, but values are in B-H format)")
+        L.append("  H-B Curve = Variable coupled iter")
+        L.append("    Real Monotone Cubic")
+
+        for b, h in d["bh"]:
+            L.append("      %s\t%s" % (fmt(b), fmt(h)))
+
+        L.append("    End")
+
+    else:
+
+        L.append("  Relative Permeability = Real " + fmt(d["mur"]))
+
+        if beh == "Permanent magnet" and d["mur"] > 0:
+
+            m = d["br"] / (MU0 * d["mur"])
+
+            L.append(
+                "  ! Remanence Br = %s T  ->  M = Br/(mu0*mur) = %s A/m"
+                % (fmt(d["br"]), fmt(m))
+            )
+            L.append(
+                "  ! (the magnetization direction is set in the Body Force)"
+            )
+
+    if d["kh"] or d["ke"] or d["ka"]:
+
+        # coefficients of the FourierLoss solver (ElmerSolver, tab Loss):
+        # P = C1 f^a1 B^b1 + C2 f^a2 B^b2 + C3 f^a3 B^b3
+        for n, key, label in ((1, "kh", "hysteresis"),
+                              (2, "ke", "eddy currents"),
+                              (3, "ka", "excess")):
+
+            L.append("  ! C%d  (%s)" % (n, label))
+            L.append(
+                '  Harmonic Loss Coefficient %d = Variable "Frequency"' % n
+            )
+            L.append("    Real")
+            L.append("      0.0 $%s" % fmt(d[key]))
+            L.append("      %s $%s" % (fmt(d["fmax"]), fmt(d[key])))
+            L.append("    End")
+
+        L.append(
+            "  ! Core loss: kh=%s ke=%s ka=%s alpha=%s beta=%s "
+            "thickness=%s mm stacking=%s" % (
+                fmt(d["kh"]), fmt(d["ke"]), fmt(d["ka"]),
+                fmt(d["alpha"]), fmt(d["beta"]),
+                fmt(d["thickness"]), fmt(d["stack"])
+            )
+        )
+
+    for line in d["extra"].splitlines():
+
+        if line.strip():
+            L.append(line if line.startswith(" ") else "  " + line)
+
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------
+# FREECAD OBJECTS
+# ------------------------------------------------------------
+
+PROPS = [
+    # key, FreeCAD property type, property name
+    ("category", "App::PropertyString", "Category"),
+    ("behaviour", "App::PropertyString", MARKER_PROP),
+    ("conductivity", "App::PropertyFloat", "Conductivity"),
+    ("mur", "App::PropertyFloat", "RelPermeability"),
+    ("eps", "App::PropertyFloat", "RelPermittivity"),
+    ("density", "App::PropertyFloat", "Density"),
+    ("br", "App::PropertyFloat", "Br"),
+    ("extra", "App::PropertyString", "ExtraLines"),
+    ("kh", "App::PropertyFloat", "CoreLossKh"),
+    ("ke", "App::PropertyFloat", "CoreLossKe"),
+    ("ka", "App::PropertyFloat", "CoreLossKa"),
+    ("alpha", "App::PropertyFloat", "CoreLossAlpha"),
+    ("beta", "App::PropertyFloat", "CoreLossBeta"),
+    ("thickness", "App::PropertyFloat", "LaminationThickness"),
+    ("stack", "App::PropertyFloat", "StackingFactor"),
+    ("fmax", "App::PropertyFloat", "CoreLossFmax"),
+]
+
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Materials"
+
+    return grp
+
+
+def get_materials(doc):
+
+    mats = [o for o in doc.Objects if MARKER_PROP in o.PropertiesList]
+
+    mats.sort(key=lambda o: natural_key(o.Label))
+
+    return mats
+
+
+def get_surface_entities(doc):
+
+    ents = [
+        o for o in doc.Objects
+        if ENTITY_TYPE_PROP in o.PropertiesList
+        and getattr(o, ENTITY_TYPE_PROP) == "Surface"
+    ]
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def unique_label(doc, base, exclude=None):
+
+    base = clean_name(base) or "Material"
+
+    existing = set(
+        o.Label for o in get_materials(doc)
+        if exclude is None or o.Name != exclude.Name
+    )
+
+    name = base
+    n = 2
+
+    while name in existing:
+        name = "%s_%d" % (base, n)
+        n += 1
+
+    return name
+
+
+def apply_dict(obj, d):
+
+    for key, ptype, pname in PROPS:
+
+        if pname not in obj.PropertiesList:
+            obj.addProperty(ptype, pname, "Elmer", "")
+
+        setattr(obj, pname, d[key])
+
+    if "BHCurve" not in obj.PropertiesList:
+        obj.addProperty(
+            "App::PropertyString", "BHCurve", "Elmer",
+            "B H pairs, one per line"
+        )
+
+    obj.BHCurve = bh_to_text(d["bh"])
+
+    if "Entities" not in obj.PropertiesList:
+        obj.addProperty(
+            "App::PropertyLinkList", "Entities", "Elmer",
+            "Entities that use this material"
+        )
+
+
+def object_to_dict(obj):
+
+    d = new_material()
+
+    d["name"] = obj.Label
+
+    for key, ptype, pname in PROPS:
+
+        if pname in obj.PropertiesList:
+            d[key] = getattr(obj, pname)
+
+    d["bh"] = parse_pairs(getattr(obj, "BHCurve", ""))
+
+    return d
+
+
+def create_material(doc, d):
+
+    obj = doc.addObject("App::FeaturePython", "ElmerMaterial")
+
+    apply_dict(obj, d)
+
+    obj.Label = unique_label(doc, d["name"], exclude=obj)
+
+    get_group(doc).addObject(obj)
+
+    return obj
+
+
+def owner_of(entity, materials):
+
+    for m in materials:
+        if any(e.Name == entity.Name for e in m.Entities):
+            return m
+
+    return None
+
+
+def assign_entity(entity, material, materials):
+    """Move an entity to a material (an entity has ONE material)."""
+
+    for m in materials:
+
+        others = [e for e in m.Entities if e.Name != entity.Name]
+
+        if m.Name == material.Name:
+            others.append(entity)
+
+        m.Entities = others
+
+
+def unassign_entity(entity, material):
+
+    material.Entities = [
+        e for e in material.Entities if e.Name != entity.Name
+    ]
+
+
+def entity_label(entity):
+    return clean_name(entity.Label)
+
+
+# ------------------------------------------------------------
+# FILES
+# ------------------------------------------------------------
+
+def write_material_files(doc, project_dir):
+    """One .sif per material + materials.json. Returns the folder."""
+
+    mdir = os.path.join(project_dir, "materials")
+
+    os.makedirs(mdir, exist_ok=True)
+
+    data = []
+
+    for m in get_materials(doc):
+
+        d = object_to_dict(m)
+
+        if d["behaviour"] == "BH curve":
+
+            ok, msg = check_bh(d["bh"])
+
+            if not ok:
+                raise RuntimeError(
+                    "Material '%s': BH curve - %s" % (d["name"], msg)
+                )
+
+        fname = clean_name(d["name"]) + ".sif"
+
+        with open(os.path.join(mdir, fname), "w") as f:
+
+            f.write("! Generated by ElmerMaterials.FCMacro\n")
+            f.write(material_text(d))
+
+        d["file"] = fname
+        d["entities"] = [entity_label(e) for e in m.Entities]
+
+        data.append(d)
+
+    with open(os.path.join(mdir, "materials.json"), "w") as f:
+        json.dump({"materials": data}, f, indent=2)
+
+    return mdir, len(data)
+
+
+# ------------------------------------------------------------
+# WIDGETS
+# ------------------------------------------------------------
+
+class SciEdit(QtWidgets.QLineEdit):
+    """Number field that accepts / shows scientific notation."""
+
+    def __init__(self, value=0.0):
+
+        super().__init__()
+
+        v = QtGui.QDoubleValidator()
+        v.setNotation(QtGui.QDoubleValidator.ScientificNotation)
+        v.setLocale(QtCore.QLocale.c())
+
+        self.setValidator(v)
+        self.setValue(value)
+
+    def value(self):
+
+        try:
+            return float(self.text().replace(",", "."))
+        except ValueError:
+            return 0.0
+
+    def setValue(self, v):
+        self.setText("%.8g" % v)
+
+
+class BHPlot(QtWidgets.QWidget):
+    """Small B-H plot (B vertical, H horizontal)."""
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.pts = []
+        self.setMinimumSize(280, 200)
+
+    def set_points(self, pts):
+
+        self.pts = list(pts)
+        self.update()
+
+    def paintEvent(self, event):
+
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+
+        p.fillRect(self.rect(), self.palette().base())
+
+        text_color = self.palette().color(QtGui.QPalette.Text)
+
+        p.setPen(text_color)
+
+        r = self.rect().adjusted(46, 12, -12, -26)
+
+        p.drawRect(r)
+
+        pts = [q for q in self.pts if q[0] >= 0 and q[1] >= 0]
+
+        if len(pts) < 2:
+            p.drawText(r, QtCore.Qt.AlignCenter, "no curve")
+            return
+
+        xmax = max(q[1] for q in pts)
+
+        for b, h in pts:
+            if b >= 2.0:
+                xmax = h * 1.3
+                break
+
+        if xmax <= 0:
+            xmax = 1.0
+
+        ymax = max(2.0, max(q[0] for q in pts))
+
+        def to_px(b, h):
+            x = r.left() + h / xmax * r.width()
+            y = r.bottom() - b / ymax * r.height()
+            return QtCore.QPointF(x, y)
+
+        inside = [q for q in pts if q[1] <= xmax]
+
+        p.setPen(QtGui.QPen(QtGui.QColor(30, 120, 220), 2))
+
+        for i in range(1, len(inside)):
+            p.drawLine(
+                to_px(inside[i - 1][0], inside[i - 1][1]),
+                to_px(inside[i][0], inside[i][1])
+            )
+
+        p.setPen(text_color)
+
+        p.drawText(2, r.top() + 10, "%.3g T" % ymax)
+        p.drawText(2, r.bottom(), "0")
+        p.drawText(r.left(), self.height() - 6, "0")
+        p.drawText(
+            r.right() - 90, self.height() - 6, "%.3g A/m" % xmax
+        )
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+class MaterialDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Materials")
+        self.setMinimumSize(980, 680)
+
+        self.loaded_name = None
+        self.busy = False
+
+        self.library, self.user_names = load_library()
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Materials")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        # project folder
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(QtWidgets.QLabel("Project folder:"))
+
+        self.project_dir = QtWidgets.QLineEdit(self.initial_project_dir())
+        self.project_dir.editingFinished.connect(self.store_project_dir)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        row.addWidget(self.project_dir, 1)
+        row.addWidget(browse)
+
+        layout.addLayout(row)
+
+        # main area
+
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+
+        split.addWidget(self.build_left())
+        split.addWidget(self.build_right())
+        split.setStretchFactor(1, 1)
+
+        layout.addWidget(split, 1)
+
+        # bottom
+
+        bottom = QtWidgets.QHBoxLayout()
+
+        write_button = QtWidgets.QPushButton("Write material files")
+        write_button.setMinimumHeight(36)
+        write_button.clicked.connect(self.write_files)
+
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.clicked.connect(self.close)
+
+        bottom.addWidget(write_button)
+        bottom.addWidget(close_button)
+
+        layout.addLayout(bottom)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        self.refresh_material_list()
+
+    # --------------------------------------------------------
+    # PROJECT FOLDER
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+
+    def initial_project_dir(self):
+
+        doc = self.doc()
+
+        grp = doc.getObject(GROUP_NAME)
+
+        if grp is not None and "ProjectDir" in grp.PropertiesList \
+                and grp.ProjectDir:
+            return grp.ProjectDir
+
+        if doc.FileName:
+            return os.path.dirname(doc.FileName)
+
+        return DEFAULT_PROJECTS
+
+    # --------------------------------------------------------
+
+    def store_project_dir(self):
+
+        grp = get_group(self.doc())
+
+        if "ProjectDir" not in grp.PropertiesList:
+            grp.addProperty(
+                "App::PropertyString", "ProjectDir", "Elmer",
+                "Project folder"
+            )
+
+        grp.ProjectDir = self.project_dir.text().strip()
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_project_dir()
+
+    # --------------------------------------------------------
+    # LEFT: material list + library
+    # --------------------------------------------------------
+
+    def build_left(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        lay.addWidget(QtWidgets.QLabel("Project materials:"))
+
+        self.mat_list = QtWidgets.QListWidget()
+        self.mat_list.currentItemChanged.connect(self.on_material_changed)
+        lay.addWidget(self.mat_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        new_button = QtWidgets.QPushButton("New")
+        new_button.clicked.connect(self.new_empty)
+
+        dup_button = QtWidgets.QPushButton("Duplicate")
+        dup_button.clicked.connect(self.duplicate)
+
+        del_button = QtWidgets.QPushButton("Delete")
+        del_button.clicked.connect(self.delete)
+
+        row.addWidget(new_button)
+        row.addWidget(dup_button)
+        row.addWidget(del_button)
+
+        lay.addLayout(row)
+
+        box = QtWidgets.QGroupBox("Library")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        self.lib_combo = QtWidgets.QComboBox()
+        blay.addWidget(self.lib_combo)
+
+        add_button = QtWidgets.QPushButton("Add to project")
+        add_button.clicked.connect(self.add_from_library)
+
+        save_button = QtWidgets.QPushButton(
+            "Save selected material to library"
+        )
+        save_button.clicked.connect(self.save_to_library)
+
+        blay.addWidget(add_button)
+        blay.addWidget(save_button)
+
+        lay.addWidget(box)
+
+        self.refresh_library_combo()
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_library_combo(self):
+
+        self.lib_combo.clear()
+
+        for name in sorted(self.library, key=natural_key):
+
+            label = name + ("  (user)" if name in self.user_names else "")
+
+            self.lib_combo.addItem(label, name)
+
+    # --------------------------------------------------------
+    # RIGHT: editor + assignment
+    # --------------------------------------------------------
+
+    def build_right(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        self.tabs.addTab(self.build_general_tab(), "General")
+        self.tabs.addTab(self.build_bh_tab(), "BH curve")
+        self.tabs.addTab(self.build_extra_tab(), "Extra Elmer lines")
+        self.tabs.addTab(self.build_loss_tab(), "Core loss")
+        self.tabs.addTab(self.build_preview_tab(), "File preview")
+
+        self.tabs.currentChanged.connect(self.on_tab_changed)
+
+        lay.addWidget(self.tabs, 3)
+
+        lay.addWidget(self.build_assign_group(), 2)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_general_tab(self):
+
+        page = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(page)
+
+        self.f_name = QtWidgets.QLineEdit()
+        self.f_category = QtWidgets.QLineEdit()
+
+        self.f_behaviour = QtWidgets.QComboBox()
+        self.f_behaviour.addItems(BEHAVIOURS)
+        self.f_behaviour.currentIndexChanged.connect(self.update_enabled)
+
+        self.f_cond = SciEdit()
+        self.f_mur = SciEdit(1.0)
+        self.f_eps = SciEdit(1.0)
+        self.f_density = SciEdit()
+        self.f_br = SciEdit()
+
+        self.f_mur.textChanged.connect(self.update_magnet_label)
+        self.f_br.textChanged.connect(self.update_magnet_label)
+
+        self.m_label = QtWidgets.QLabel("")
+
+        form.addRow("Name:", self.f_name)
+        form.addRow("Category:", self.f_category)
+        form.addRow("Magnetic behaviour:", self.f_behaviour)
+        form.addRow("Electric conductivity [S/m]:", self.f_cond)
+        form.addRow("Relative permeability (linear / magnet):", self.f_mur)
+        form.addRow("Remanence Br [T] (magnet):", self.f_br)
+        form.addRow("Magnetization M (calculated):", self.m_label)
+        form.addRow("Relative permittivity:", self.f_eps)
+        form.addRow("Density [kg/m3]:", self.f_density)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_bh_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        self.bh_table = QtWidgets.QTableWidget(0, 2)
+        self.bh_table.setHorizontalHeaderLabels(["B (T)", "H (A/m)"])
+        self.bh_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.Stretch
+        )
+        self.bh_table.itemChanged.connect(self.on_bh_changed)
+
+        left.addWidget(self.bh_table)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("Paste", self.bh_paste),
+            ("Import CSV", self.bh_import),
+            ("+ row", self.bh_add_row),
+            ("- row", self.bh_remove_row),
+            ("Clear", self.bh_clear),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        right = QtWidgets.QVBoxLayout()
+
+        self.bh_plot = BHPlot()
+        right.addWidget(self.bh_plot, 1)
+
+        self.bh_status = QtWidgets.QLabel("")
+        self.bh_status.setWordWrap(True)
+        right.addWidget(self.bh_status)
+
+        lay.addLayout(left, 1)
+        lay.addLayout(right, 1)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_extra_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        hint = QtWidgets.QLabel(
+            "Any additional Elmer material lines, one per line, written "
+            "as they are, e.g.\n"
+            "Heat Conductivity = Real 130000.0\n"
+            "Youngs Modulus = Real 71700000.0"
+        )
+
+        self.f_extra = QtWidgets.QPlainTextEdit()
+        self.f_extra.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        lay.addWidget(hint)
+        lay.addWidget(self.f_extra)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_loss_tab(self):
+
+        page = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(page)
+
+        self.f_kh = SciEdit()
+        self.f_ke = SciEdit()
+        self.f_ka = SciEdit()
+        self.f_alpha = SciEdit(1.0)
+        self.f_beta = SciEdit(2.0)
+        self.f_thick = SciEdit()
+        self.f_stack = SciEdit(1.0)
+        self.f_fmax = SciEdit(10000.0)
+
+        hint = QtWidgets.QLabel(
+            "P = kh * f^a1 * B^b1 + ke * f^a2 * B^b2 + ka * f^a3 * B^b3  "
+            "(a1, b1 = alpha, beta; a2, b2 = 2, 2; a3, b3 = 1.5, 1.5)\n"
+            "Written as 'Harmonic Loss Coefficient 1, 2, 3' (C1 = kh, "
+            "C2 = ke, C3 = ka) for the FourierLoss solver of ElmerSolver "
+            "(also saved in materials.json). The units are those of your "
+            "coefficients."
+        )
+
+        form.addRow(hint)
+        form.addRow("kh (hysteresis):", self.f_kh)
+        form.addRow("ke (eddy current):", self.f_ke)
+        form.addRow("ka (excess):", self.f_ka)
+        form.addRow("alpha:", self.f_alpha)
+        form.addRow("beta:", self.f_beta)
+        form.addRow("Lamination thickness [mm]:", self.f_thick)
+        form.addRow("Stacking factor:", self.f_stack)
+        form.addRow("Loss coefficient tables up to [Hz]:", self.f_fmax)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_preview_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        self.preview = QtWidgets.QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        lay.addWidget(self.preview)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def build_assign_group(self):
+
+        box = QtWidgets.QGroupBox(
+            "Assign to entities (Surface entities of ElmerEntities)"
+        )
+        lay = QtWidgets.QVBoxLayout(box)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.filter_edit = QtWidgets.QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter (e.g. bar)")
+        self.filter_edit.textChanged.connect(self.apply_filter)
+
+        all_button = QtWidgets.QPushButton("Assign all shown")
+        all_button.clicked.connect(lambda: self.bulk(True))
+
+        none_button = QtWidgets.QPushButton("Unassign all shown")
+        none_button.clicked.connect(lambda: self.bulk(False))
+
+        row.addWidget(self.filter_edit, 1)
+        row.addWidget(all_button)
+        row.addWidget(none_button)
+
+        lay.addLayout(row)
+
+        self.ent_list = QtWidgets.QListWidget()
+        self.ent_list.itemChanged.connect(self.on_entity_toggled)
+        self.ent_list.currentItemChanged.connect(self.highlight_entity)
+
+        lay.addWidget(self.ent_list)
+
+        hint = QtWidgets.QLabel(
+            "Tick an entity to give it the selected material. An entity "
+            "can have only one material: ticking moves it from its "
+            "previous material."
+        )
+        hint.setWordWrap(True)
+
+        lay.addWidget(hint)
+
+        return box
+
+    # --------------------------------------------------------
+    # MATERIAL LIST
+    # --------------------------------------------------------
+
+    def refresh_material_list(self, select=None):
+
+        doc = self.doc()
+
+        self.mat_list.blockSignals(True)
+        self.mat_list.clear()
+
+        for m in get_materials(doc):
+
+            item = QtWidgets.QListWidgetItem(m.Label)
+            item.setData(QtCore.Qt.UserRole, m.Name)
+            self.mat_list.addItem(item)
+
+        self.mat_list.blockSignals(False)
+
+        target = select or self.loaded_name
+
+        row = 0
+
+        for i in range(self.mat_list.count()):
+            if self.mat_list.item(i).data(QtCore.Qt.UserRole) == target:
+                row = i
+                break
+
+        self.loaded_name = None
+
+        if self.mat_list.count():
+            self.mat_list.setCurrentRow(row)
+            self.on_material_changed(self.mat_list.currentItem(), None)
+        else:
+            self.refresh_entity_list()
+
+    # --------------------------------------------------------
+
+    def on_material_changed(self, current, previous):
+
+        if self.loaded_name:
+            self.save_loaded()
+
+        if current is None:
+            self.loaded_name = None
+            self.refresh_entity_list()
+            return
+
+        name = current.data(QtCore.Qt.UserRole)
+
+        obj = self.doc().getObject(name)
+
+        if obj is None:
+            return
+
+        self.loaded_name = name
+
+        self.load_dict(object_to_dict(obj))
+
+        self.refresh_entity_list()
+
+    # --------------------------------------------------------
+    # EDITOR <-> DICT
+    # --------------------------------------------------------
+
+    def load_dict(self, d):
+
+        self.f_name.setText(d["name"])
+        self.f_category.setText(d["category"])
+
+        i = self.f_behaviour.findText(d["behaviour"])
+        self.f_behaviour.setCurrentIndex(max(0, i))
+
+        self.f_cond.setValue(d["conductivity"])
+        self.f_mur.setValue(d["mur"])
+        self.f_eps.setValue(d["eps"])
+        self.f_density.setValue(d["density"])
+        self.f_br.setValue(d["br"])
+
+        self.f_extra.setPlainText(d["extra"])
+
+        self.f_kh.setValue(d["kh"])
+        self.f_ke.setValue(d["ke"])
+        self.f_ka.setValue(d["ka"])
+        self.f_alpha.setValue(d["alpha"])
+        self.f_beta.setValue(d["beta"])
+        self.f_thick.setValue(d["thickness"])
+        self.f_stack.setValue(d["stack"])
+        self.f_fmax.setValue(d["fmax"])
+
+        self.set_bh_table(d["bh"])
+
+        self.update_enabled()
+        self.update_magnet_label()
+
+        if self.tabs.currentIndex() == 4:
+            self.refresh_preview()
+
+    # --------------------------------------------------------
+
+    def read_dict(self):
+
+        d = new_material()
+
+        d["name"] = clean_name(self.f_name.text()) or "Material"
+        d["category"] = self.f_category.text().strip() or "Custom"
+        d["behaviour"] = self.f_behaviour.currentText()
+
+        d["conductivity"] = self.f_cond.value()
+        d["mur"] = self.f_mur.value()
+        d["eps"] = self.f_eps.value()
+        d["density"] = self.f_density.value()
+        d["br"] = self.f_br.value()
+
+        d["extra"] = self.f_extra.toPlainText()
+
+        d["kh"] = self.f_kh.value()
+        d["ke"] = self.f_ke.value()
+        d["ka"] = self.f_ka.value()
+        d["alpha"] = self.f_alpha.value()
+        d["beta"] = self.f_beta.value()
+        d["thickness"] = self.f_thick.value()
+        d["stack"] = self.f_stack.value()
+        d["fmax"] = self.f_fmax.value()
+
+        d["bh"] = self.get_bh_points()
+
+        return d
+
+    # --------------------------------------------------------
+
+    def save_loaded(self):
+        """Write the editor values into the FreeCAD object."""
+
+        if not self.loaded_name:
+            return
+
+        doc = self.doc()
+
+        obj = doc.getObject(self.loaded_name)
+
+        if obj is None:
+            return
+
+        d = self.read_dict()
+
+        apply_dict(obj, d)
+
+        new_label = unique_label(doc, d["name"], exclude=obj)
+
+        if new_label != obj.Label:
+
+            obj.Label = new_label
+
+            self.mat_list.blockSignals(True)
+
+            for i in range(self.mat_list.count()):
+
+                item = self.mat_list.item(i)
+
+                if item.data(QtCore.Qt.UserRole) == obj.Name:
+                    item.setText(new_label)
+
+            self.mat_list.blockSignals(False)
+
+            self.f_name.setText(new_label)
+
+    # --------------------------------------------------------
+
+    def update_enabled(self):
+
+        beh = self.f_behaviour.currentText()
+
+        self.f_mur.setEnabled(beh != "BH curve")
+        self.f_br.setEnabled(beh == "Permanent magnet")
+
+        self.tabs.setTabEnabled(1, beh == "BH curve")
+
+        self.update_magnet_label()
+
+    # --------------------------------------------------------
+
+    def update_magnet_label(self):
+
+        if self.f_behaviour.currentText() != "Permanent magnet":
+            self.m_label.setText("-")
+            return
+
+        mur = self.f_mur.value()
+
+        if mur <= 0:
+            self.m_label.setText("-")
+            return
+
+        self.m_label.setText(
+            "%.6g A/m   (Br / (mu0 * mur))"
+            % (self.f_br.value() / (MU0 * mur))
+        )
+
+    # --------------------------------------------------------
+
+    def on_tab_changed(self, index):
+
+        if index == 4:
+            self.refresh_preview()
+
+    # --------------------------------------------------------
+
+    def refresh_preview(self):
+
+        if not self.loaded_name:
+            self.preview.setPlainText("")
+            return
+
+        d = self.read_dict()
+
+        self.preview.setPlainText(
+            "Material  %s\n%s" % (d["name"], material_text(d))
+        )
+
+    # --------------------------------------------------------
+    # BH TABLE
+    # --------------------------------------------------------
+
+    def set_bh_table(self, pts):
+
+        self.bh_table.blockSignals(True)
+
+        self.bh_table.setRowCount(len(pts))
+
+        for r, (b, h) in enumerate(pts):
+            self.bh_table.setItem(
+                r, 0, QtWidgets.QTableWidgetItem(fmt(b))
+            )
+            self.bh_table.setItem(
+                r, 1, QtWidgets.QTableWidgetItem(fmt(h))
+            )
+
+        self.bh_table.blockSignals(False)
+
+        self.on_bh_changed()
+
+    # --------------------------------------------------------
+
+    def get_bh_points(self):
+
+        pts = []
+
+        for r in range(self.bh_table.rowCount()):
+
+            try:
+                b = float(self.bh_table.item(r, 0).text())
+                h = float(self.bh_table.item(r, 1).text())
+            except Exception:
+                continue
+
+            pts.append([b, h])
+
+        return pts
+
+    # --------------------------------------------------------
+
+    def on_bh_changed(self, *args):
+
+        pts = self.get_bh_points()
+
+        self.bh_plot.set_points(pts)
+
+        ok, msg = check_bh(pts)
+
+        self.bh_status.setText(msg)
+        self.bh_status.setStyleSheet(
+            "color: #2a8a2a;" if ok else "color: #c03030;"
+        )
+
+    # --------------------------------------------------------
+
+    def bh_paste(self):
+
+        pts = parse_pairs(QtWidgets.QApplication.clipboard().text())
+
+        if not pts:
+            self.bh_status.setText("Nothing to paste: copy 'B H' pairs.")
+            return
+
+        self.set_bh_table(pts)
+
+    # --------------------------------------------------------
+
+    def bh_import(self):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import BH curve (B H per line)", "",
+            "Text / CSV (*.csv *.txt *.dat);;All files (*)"
+        )
+
+        if not path:
+            return
+
+        try:
+            with open(path, "r") as f:
+                pts = parse_pairs(f.read())
+        except Exception as e:
+            self.bh_status.setText(str(e))
+            return
+
+        if not pts:
+            self.bh_status.setText("No 'B H' pairs found in the file.")
+            return
+
+        self.set_bh_table(pts)
+
+    # --------------------------------------------------------
+
+    def bh_add_row(self):
+
+        r = self.bh_table.rowCount()
+
+        self.bh_table.blockSignals(True)
+        self.bh_table.insertRow(r)
+        self.bh_table.setItem(r, 0, QtWidgets.QTableWidgetItem("0"))
+        self.bh_table.setItem(r, 1, QtWidgets.QTableWidgetItem("0"))
+        self.bh_table.blockSignals(False)
+
+        self.on_bh_changed()
+
+    # --------------------------------------------------------
+
+    def bh_remove_row(self):
+
+        r = self.bh_table.currentRow()
+
+        if r >= 0:
+            self.bh_table.removeRow(r)
+            self.on_bh_changed()
+
+    # --------------------------------------------------------
+
+    def bh_clear(self):
+
+        self.set_bh_table([])
+
+    # --------------------------------------------------------
+    # NEW / DUPLICATE / DELETE / LIBRARY
+    # --------------------------------------------------------
+
+    def new_empty(self):
+
+        self.save_loaded()
+
+        obj = create_material(self.doc(), new_material())
+
+        self.refresh_material_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def duplicate(self):
+
+        if not self.loaded_name:
+            return
+
+        self.save_loaded()
+
+        obj = self.doc().getObject(self.loaded_name)
+
+        d = object_to_dict(obj)
+        d["name"] = d["name"] + "_copy"
+
+        new = create_material(self.doc(), d)
+
+        self.refresh_material_list(select=new.Name)
+
+    # --------------------------------------------------------
+
+    def delete(self):
+
+        if not self.loaded_name:
+            return
+
+        obj = self.doc().getObject(self.loaded_name)
+
+        if obj is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete material",
+            "Delete material '%s'?" % obj.Label
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.loaded_name = None
+
+        self.doc().removeObject(obj.Name)
+
+        self.refresh_material_list()
+
+    # --------------------------------------------------------
+
+    def add_from_library(self):
+
+        name = self.lib_combo.currentData()
+
+        if not name:
+            return
+
+        self.save_loaded()
+
+        d = dict(self.library[name])
+
+        obj = create_material(self.doc(), d)
+
+        self.refresh_material_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def save_to_library(self):
+
+        if not self.loaded_name:
+            return
+
+        self.save_loaded()
+
+        d = self.read_dict()
+
+        try:
+            save_to_user_library(d)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Library", str(e))
+            return
+
+        self.library, self.user_names = load_library()
+        self.refresh_library_combo()
+
+        self.status.setText(
+            "'%s' saved to the user library (%s)."
+            % (d["name"], USER_LIBRARY)
+        )
+
+    # --------------------------------------------------------
+    # ASSIGNMENT
+    # --------------------------------------------------------
+
+    def refresh_entity_list(self):
+
+        doc = self.doc()
+
+        materials = get_materials(doc)
+
+        current = (
+            doc.getObject(self.loaded_name) if self.loaded_name else None
+        )
+
+        self.busy = True
+        self.ent_list.clear()
+
+        for e in get_surface_entities(doc):
+
+            owner = owner_of(e, materials)
+
+            text = entity_label(e)
+
+            if owner is not None and (
+                    current is None or owner.Name != current.Name):
+                text += "      ->  " + owner.Label
+
+            item = QtWidgets.QListWidgetItem(text)
+
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+
+            item.setCheckState(
+                QtCore.Qt.Checked
+                if (owner is not None and current is not None
+                    and owner.Name == current.Name)
+                else QtCore.Qt.Unchecked
+            )
+
+            item.setData(QtCore.Qt.UserRole, e.Name)
+
+            self.ent_list.addItem(item)
+
+        self.busy = False
+
+        if self.ent_list.count() == 0:
+            self.ent_list.addItem(
+                "No Surface entities yet: create them with "
+                "ElmerEntities.FCMacro."
+            )
+            self.ent_list.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.apply_filter()
+
+    # --------------------------------------------------------
+
+    def apply_filter(self):
+
+        text = self.filter_edit.text().strip().lower()
+
+        for i in range(self.ent_list.count()):
+
+            item = self.ent_list.item(i)
+
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    # --------------------------------------------------------
+
+    def on_entity_toggled(self, item):
+
+        if self.busy or not self.loaded_name:
+            return
+
+        doc = self.doc()
+
+        mat = doc.getObject(self.loaded_name)
+        ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+        if mat is None or ent is None:
+            return
+
+        if item.checkState() == QtCore.Qt.Checked:
+            assign_entity(ent, mat, get_materials(doc))
+        else:
+            unassign_entity(ent, mat)
+
+    # --------------------------------------------------------
+
+    def bulk(self, assign):
+
+        if not self.loaded_name:
+            return
+
+        doc = self.doc()
+
+        mat = doc.getObject(self.loaded_name)
+
+        materials = get_materials(doc)
+
+        for i in range(self.ent_list.count()):
+
+            item = self.ent_list.item(i)
+
+            if item.isHidden():
+                continue
+
+            ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+            if ent is None:
+                continue
+
+            if assign:
+                assign_entity(ent, mat, materials)
+            else:
+                unassign_entity(ent, mat)
+
+        self.refresh_entity_list()
+
+    # --------------------------------------------------------
+
+    def highlight_entity(self, current, previous):
+
+        if current is None:
+            return
+
+        try:
+
+            ent = self.doc().getObject(current.data(QtCore.Qt.UserRole))
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            base, subs = link[0], list(link[1])
+
+            Gui.Selection.clearSelection()
+
+            for s in subs:
+                Gui.Selection.addSelection(
+                    base.Document.Name, base.Name, s
+                )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+    # FILES
+    # --------------------------------------------------------
+
+    def write_files(self):
+
+        try:
+
+            self.save_loaded()
+
+            folder = os.path.expanduser(self.project_dir.text().strip())
+
+            if not folder:
+                raise RuntimeError("Please set the project folder.")
+
+            self.store_project_dir()
+
+            mdir, count = write_material_files(self.doc(), folder)
+
+            assigned = sum(
+                len(m.Entities) for m in get_materials(self.doc())
+            )
+
+            msg = "%d material file(s) + materials.json written to:\n%s" \
+                % (count, mdir)
+
+            self.status.setText(
+                msg.replace("\n", " ")
+                + "   (%d entities assigned)" % assigned
+            )
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Materials", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Materials", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+            self.save_loaded()
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Materials",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_material_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_material_dialog = MaterialDialog(Gui.getMainWindow())
+    Gui._elmer_material_dialog.show()

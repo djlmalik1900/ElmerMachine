@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1032.473 1047.767">
+  <defs>
+    <style>
+      .cls-1{fill:#ffffff}
+      .cls-2{fill:none;stroke:#ff0909;stroke-width:140;stroke-linejoin:bevel}
+      .cls-3{fill:none;stroke:#0013c9;stroke-width:140;stroke-linejoin:bevel}
+      .cls-4{fill:none;stroke:#00a205;stroke-width:140;stroke-linejoin:bevel}
+    </style>
+    <mask id="mask-1" maskUnits="userSpaceOnUse" color-interpolation="sRGB" x="14.939" y="7.579" width="622.217" height="1013.812">
+      <rect x="14.939" y="7.579" width="622.217" height="1013.812" fill="#fff"/>
+      <path d="M562.731 737.135 L322.623 950.391 L85.939 727.742 L89.364 291.836 L329.472 78.579 L566.156 301.229 Z" fill="#000"/>
+    </mask>
+    <mask id="mask-2" maskUnits="userSpaceOnUse" color-interpolation="sRGB" x="205.128" y="-1" width="622.217" height="1013.812">
+      <rect x="205.128" y="-1" width="622.217" height="1013.812" fill="#fff"/>
+      <path d="M752.92 728.556 L512.812 941.812 L276.128 719.162 L279.553 283.256 L519.661 70 L756.345 292.65 Z" fill="#000"/>
+    </mask>
+    <mask id="mask-3" maskUnits="userSpaceOnUse" color-interpolation="sRGB" x="395.317" y="7.579" width="622.217" height="1013.812">
+      <rect x="395.317" y="7.579" width="622.217" height="1013.812" fill="#fff"/>
+      <path d="M943.109 737.135 L703 950.391 L466.317 727.742 L469.742 291.836 L709.85 78.579 L946.533 301.229 Z" fill="#000"/>
+    </mask>
+  </defs>
+  <title>Untitled-1</title>
+  <g id="Layer_2" data-name="Layer 2">
+    <path d="M144.339 1.651 L888.133 1.651 C967.85 1.651 1032.473 66.274 1032.473 145.99 L1032.473 903.428 C1032.473 983.144 967.85 1047.767 888.133 1047.767 L144.339 1047.767 C64.623 1047.767 0 983.144 0 903.428 L0 145.99 C0 66.274 64.623 1.651 144.339 1.651 Z" class="cls-1"/>
+  </g>
+  <g id="Layer_1" data-name="Layer 1">
+    <g>
+      <polygon points="562.731,737.135 322.623,950.391 85.939,727.742 89.364,291.836 329.472,78.579 566.156,301.229" class="cls-2" mask="url(#mask-1)"/>
+    </g>
+    <g>
+      <polygon points="752.92,728.556 512.812,941.812 276.128,719.162 279.553,283.256 519.661,70 756.345,292.65" class="cls-3" mask="url(#mask-2)"/>
+    </g>
+    <g>
+      <polygon points="943.109,737.135 703,950.391 466.317,727.742 469.742,291.836 709.85,78.579 946.533,301.229" class="cls-4" mask="url(#mask-3)"/>
+    </g>
+  </g>
+</svg>

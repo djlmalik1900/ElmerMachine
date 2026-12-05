@@ -1,0 +1,5079 @@
+# -*- coding: utf-8 -*-
+# ElmerExcitation.FCMacro
+#
+# Excitations for Elmer FEM (2D):
+#
+# Tab 1 - Current density (assigned to Surface entities)
+#     * Complex       real + imaginary part  [A/mm2]       (harmonic)
+#     * Sine wave     amplitude [A/mm2], frequency [Hz], phase [deg]
+#     * MATC          your own expression of tx (time)     [A/mm2]
+#
+# Tab 2 - Circuits (elmer_circuitbuilder)
+#     * circuits made of components: V, I, R, L, C and stranded Coils
+#     * components and component numbers are created automatically
+#     * a coil is assigned to entities: the body numbers (Master Bodies)
+#       are read from mesh.names when the circuit is written, so they are
+#       always correct, even after the mesh is regenerated or united
+#     * writes  circuits/circuit.py  and runs the builder to produce
+#       circuits/circuit.definitions
+#
+# Output (<project>/excitations/ and <project>/circuits/):
+#     <name>.sif (Body Force lines), excitations.json,
+#     circuit.py, circuit.definitions, circuits.json
+
+import json
+import keyword
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerExcitations"
+
+# settings that must survive FreeCAD sessions and documents (the path of
+# the circuit builder is entered once)
+PREFS = App.ParamGet(
+    "User parameter:BaseApp/Preferences/Macros/ElmerExcitation"
+)
+
+CD_MARKER = "ElmerCurrentDensityMode"   # marker + mode of a current density
+CIRCUIT_OBJECT = "ElmerCircuits"        # holds all circuit data (JSON)
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+CD_MODES = [
+    ("complex", "Complex: real + imaginary [A/mm2]"),
+    ("sine", "Sine wave: amplitude, frequency, phase"),
+    ("matc", "MATC expression"),
+]
+
+COMP_TYPES = ["V", "I", "R", "L", "C", "Coil"]
+
+# names that would hide builder functions in the generated script
+RESERVED = {
+    "V", "I", "R", "L", "C", "c", "sys", "main", "output_file",
+    "ElmerComponent", "number_of_circuits", "generate_elmer_circuits",
+}
+
+A_PER_MM2 = 1e6          # A/mm2 -> A/m2 (the sif is in SI units)
+
+BF_MARKER = "ElmerBodyForceText"        # marker + raw text of a body force
+
+WAVE_MODES = [
+    ("dc", "DC / phasor: Re + Im (harmonic)"),
+    ("sine", "Sine wave: amplitude, frequency, phase"),
+    ("matc", "MATC expression"),
+]
+
+# snippets that can be inserted in a general body force
+BF_TEMPLATES = [
+    ("Current density, time dependent",
+     "Current Density = Variable time\n"
+     "  Real MATC \"1e6*5*sin(2*pi*50*tx)\""),
+    ("Current density, harmonic (re + im)",
+     "Current Density = Real 5e6\n"
+     "Current Density Im = Real 0"),
+    ("Magnetization (fixed)",
+     "Magnetization 1 = Real 0\n"
+     "Magnetization 2 = Real 900000\n"
+     "Magnetization 3 = Real 0"),
+    ("Heat source",
+     "Heat Source = Real 1e5"),
+    ("Joule heat for the heat equation (induction heating)",
+     "Joule Heat = Logical True"),
+    ("Heat source from the Joule heating field (induction heating)",
+     'Heat Source = Variable "Joule Heating"'),
+    ("Mesh rotation (degrees)",
+     "Mesh Rotate 3 = Variable time\n"
+     "  Real MATC \"180/pi*2*pi*f/pp*(1-slip)*tx\""),
+]
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def fmt(v):
+    return "%.10g" % v
+
+
+def to_int(text, default=0):
+    try:
+        return int(float(str(text).strip()))
+    except ValueError:
+        return default
+
+
+def to_float(text, default=0.0):
+    try:
+        return float(str(text).strip().replace(",", "."))
+    except ValueError:
+        return default
+
+
+def py_name(name):
+    """Valid Python variable name for a component."""
+
+    n = clean_name(name).replace("-", "_")
+
+    if not n or not (n[0].isalpha() or n[0] == "_"):
+        n = "c_" + n
+
+    return n
+
+
+# ------------------------------------------------------------
+# DOCUMENT
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Excitations"
+
+    for name in ("ProjectDir", "BuilderDir", "MeshNames"):
+        if name not in grp.PropertiesList:
+            grp.addProperty("App::PropertyString", name, "Elmer", "")
+
+    return grp
+
+
+def default_project_dir(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is not None and "ProjectDir" in grp.PropertiesList \
+            and grp.ProjectDir:
+        return grp.ProjectDir
+
+    for other in ("ElmerMaterials", "ElmerMagnets"):
+
+        g = doc.getObject(other)
+
+        if g is not None and "ProjectDir" in g.PropertiesList \
+                and g.ProjectDir:
+            return g.ProjectDir
+
+    if doc.FileName:
+        return os.path.dirname(doc.FileName)
+
+    return DEFAULT_PROJECTS
+
+
+def get_surface_entities(doc):
+
+    ents = [
+        o for o in doc.Objects
+        if ENTITY_TYPE_PROP in o.PropertiesList
+        and getattr(o, ENTITY_TYPE_PROP) == "Surface"
+    ]
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def get_face_entities(doc):
+    """3D boundary entities (faces): the terminals of open coils."""
+
+    ents = []
+
+    for o in doc.Objects:
+
+        if ENTITY_TYPE_PROP not in o.PropertiesList:
+            continue
+
+        if getattr(o, ENTITY_TYPE_PROP) == "Surface":
+            continue
+
+        dim = getattr(o, "ElmerEntityDim", 0) \
+            if "ElmerEntityDim" in o.PropertiesList else 0
+
+        if int(dim or 0) == 2:
+            ents.append(o)
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def entity_label(e):
+    return clean_name(e.Label)
+
+
+def parse_mesh_names(path):
+    """Returns ({body name: id}, {boundary name: id})."""
+
+    bodies = {}
+    boundaries = {}
+
+    section = None
+
+    with open(path, "r") as f:
+
+        for line in f:
+
+            s = line.strip()
+
+            if s.startswith("!"):
+
+                low = s.lower()
+
+                if "bod" in low:
+                    section = "body"
+                elif "bound" in low:
+                    section = "boundary"
+
+                continue
+
+            m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+
+            if not m:
+                continue
+
+            if section == "body":
+                bodies[m.group(1)] = int(m.group(2))
+            elif section == "boundary":
+                boundaries[m.group(1)] = int(m.group(2))
+
+    return bodies, boundaries
+
+
+# ------------------------------------------------------------
+# CURRENT DENSITY
+# ------------------------------------------------------------
+
+def new_cd(name="J1"):
+
+    return {
+        "name": name,
+        "mode": "complex",
+        "re": 0.0, "im": 0.0,
+        "amp": 0.0, "freq": 50.0, "phase": 0.0,
+        "expr": "5*sin(2*pi*50*tx)",
+        "reverse": False,
+    }
+
+
+CD_PROPS = [
+    ("mode", "App::PropertyString", CD_MARKER),
+    ("re", "App::PropertyFloat", "Real"),
+    ("im", "App::PropertyFloat", "Imag"),
+    ("amp", "App::PropertyFloat", "Amplitude"),
+    ("freq", "App::PropertyFloat", "Frequency"),
+    ("phase", "App::PropertyFloat", "Phase"),
+    ("expr", "App::PropertyString", "Expression"),
+    ("reverse", "App::PropertyBool", "Reverse"),
+]
+
+
+def cd_text(d):
+    """Body Force lines of a current density (2D: along z)."""
+
+    sign = -1.0 if d["reverse"] else 1.0
+
+    L = ["  ! Current density %s" % d["name"]]
+
+    if d["mode"] == "complex":
+
+        L.append(
+            "  Current Density = Real %s"
+            % fmt(sign * d["re"] * A_PER_MM2)
+        )
+        L.append(
+            "  Current Density Im = Real %s"
+            % fmt(sign * d["im"] * A_PER_MM2)
+        )
+
+    elif d["mode"] == "sine":
+
+        phase = d["phase"]
+
+        L.append("  Current Density = Variable time")
+        L.append(
+            '    Real MATC "%s*sin(2*pi*%s*tx %s %s*pi/180)"'
+            % (fmt(sign * d["amp"] * A_PER_MM2), fmt(d["freq"]),
+               "-" if phase < 0 else "+", fmt(abs(phase)))
+        )
+
+    else:
+
+        expr = d["expr"].replace('"', "").strip() or "0"
+
+        L.append("  Current Density = Variable time")
+        L.append(
+            '    Real MATC "%s1e6*(%s)"'
+            % ("-" if d["reverse"] else "", expr)
+        )
+
+    return "\n".join(L) + "\n"
+
+
+def get_cds(doc):
+
+    cds = [o for o in doc.Objects if CD_MARKER in o.PropertiesList]
+
+    cds.sort(key=lambda o: natural_key(o.Label))
+
+    return cds
+
+
+def cd_to_dict(obj):
+
+    d = new_cd(obj.Label)
+
+    for key, ptype, pname in CD_PROPS:
+        if pname in obj.PropertiesList:
+            d[key] = getattr(obj, pname)
+
+    return d
+
+
+def apply_cd(obj, d):
+
+    for key, ptype, pname in CD_PROPS:
+
+        if pname not in obj.PropertiesList:
+            obj.addProperty(ptype, pname, "Elmer", "")
+
+        setattr(obj, pname, d[key])
+
+    if "Entities" not in obj.PropertiesList:
+        obj.addProperty(
+            "App::PropertyLinkList", "Entities", "Elmer",
+            "Entities that carry this current density"
+        )
+
+
+def unique_cd_label(doc, base, exclude=None):
+
+    base = clean_name(base) or "J"
+
+    existing = set(
+        o.Label for o in get_cds(doc)
+        if exclude is None or o.Name != exclude.Name
+    )
+
+    name = base
+    n = 2
+
+    while name in existing:
+        name = "%s_%d" % (base, n)
+        n += 1
+
+    return name
+
+
+def create_cd(doc, d):
+
+    obj = doc.addObject("App::FeaturePython", "ElmerCurrentDensity")
+
+    apply_cd(obj, d)
+
+    obj.Label = unique_cd_label(doc, d["name"], exclude=obj)
+
+    get_group(doc).addObject(obj)
+
+    return obj
+
+
+def cd_owner(entity, cds):
+
+    for o in cds:
+        if any(e.Name == entity.Name for e in o.Entities):
+            return o
+
+    return None
+
+
+def assign_cd(entity, target, cds):
+
+    for o in cds:
+
+        others = [e for e in o.Entities if e.Name != entity.Name]
+
+        if o.Name == target.Name:
+            others.append(entity)
+
+        o.Entities = others
+
+
+def unassign_cd(entity, target):
+
+    target.Entities = [
+        e for e in target.Entities if e.Name != entity.Name
+    ]
+
+
+# ------------------------------------------------------------
+# GENERAL BODY FORCE
+# ------------------------------------------------------------
+
+def get_bfs(doc):
+
+    bfs = [o for o in doc.Objects if BF_MARKER in o.PropertiesList]
+
+    bfs.sort(key=lambda o: natural_key(o.Label))
+
+    return bfs
+
+
+def unique_bf_label(doc, base, exclude=None):
+
+    base = clean_name(base) or "BodyForce"
+
+    existing = set(
+        o.Label for o in get_bfs(doc)
+        if exclude is None or o.Name != exclude.Name
+    )
+
+    name = base
+    n = 2
+
+    while name in existing:
+        name = "%s_%d" % (base, n)
+        n += 1
+
+    return name
+
+
+def create_bf(doc, name, text):
+
+    obj = doc.addObject("App::FeaturePython", "ElmerBodyForce")
+
+    obj.addProperty(
+        "App::PropertyString", BF_MARKER, "Elmer",
+        "Elmer lines of the Body Force"
+    )
+
+    obj.addProperty(
+        "App::PropertyLinkList", "Entities", "Elmer",
+        "Entities that use this body force"
+    )
+
+    setattr(obj, BF_MARKER, text)
+
+    obj.Label = unique_bf_label(doc, name, exclude=obj)
+
+    get_group(doc).addObject(obj)
+
+    return obj
+
+
+def bf_lines(name, text):
+    """Raw text -> indented property lines."""
+
+    L = ["  ! Body force %s" % name]
+
+    for line in text.splitlines():
+
+        if line.strip():
+            L.append("  " + line.rstrip())
+
+    return "\n".join(L) + "\n"
+
+
+def write_excitation_files(doc, project_folder):
+    """
+    Current densities and general body forces ->
+    <project>/excitations/<name>.sif and excitations.json.
+    Returns (folder, number of current densities, number of body forces).
+    """
+
+    folder = os.path.join(project_folder, "excitations")
+
+    os.makedirs(folder, exist_ok=True)
+
+    cd_data = []
+    bf_data = []
+
+    for o in get_cds(doc):
+
+        d = cd_to_dict(o)
+
+        fname = clean_name(d["name"]) + ".sif"
+
+        with open(os.path.join(folder, fname), "w") as f:
+            f.write("! Generated by ElmerExcitation.FCMacro\n")
+            f.write(cd_text(d))
+
+        d["file"] = fname
+        d["entities"] = [entity_label(e) for e in o.Entities]
+
+        cd_data.append(d)
+
+    for o in get_bfs(doc):
+
+        name = clean_name(o.Label)
+
+        text = getattr(o, BF_MARKER)
+
+        fname = name + ".sif"
+
+        with open(os.path.join(folder, fname), "w") as f:
+            f.write("! Generated by ElmerExcitation.FCMacro\n")
+            f.write(bf_lines(name, text))
+
+        bf_data.append({
+            "name": name,
+            "text": text,
+            "file": fname,
+            "entities": [entity_label(e) for e in o.Entities],
+        })
+
+    with open(os.path.join(folder, "excitations.json"), "w") as f:
+        json.dump(
+            {"current_density": cd_data, "body_force": bf_data},
+            f, indent=2
+        )
+
+    return folder, len(cd_data), len(bf_data)
+
+
+def cage_file_text(bodies, cage, cn):
+    """Content of cage.definitions."""
+
+    head = (
+        "! Rotor cage: circuit %d, %d bars (components 1..%d)\n"
+        "! Generated by ElmerExcitation.FCMacro "
+        "(equations: P. Ponomarev)\n\n" % (cn, len(bodies), len(bodies))
+    )
+
+    if cage["write_er"]:
+        head += (
+            "! end ring segment (one bar):\n"
+            "$ R_er = %s\n$ L_er = %s\n\n"
+            % (fmt(cage["R_er"]), fmt(cage["L_er"]))
+        )
+
+    return head + cage_text(
+        len(bodies), bodies, cage["ns"],
+        1 if cage["antiperiodic"] else 0, cn, cage["ctype"]
+    )
+
+
+# ------------------------------------------------------------
+# CIRCUITS: data
+# ------------------------------------------------------------
+
+def new_circuit(name="Circuit", ref_node=1):
+    return {"name": name, "ref_node": ref_node, "components": []}
+
+
+def new_wave():
+    """Waveform of a V / I source (texts, so that expressions are allowed)."""
+
+    return {
+        "mode": "dc",
+        "amp": "310",
+        "freq": "f",
+        "phase": "0",
+        "expr": "",
+        "re": "",           # DC / phasor: real part (empty = the Value)
+        "im": "",           # DC / phasor: imaginary part (empty = DC only)
+    }
+
+
+def new_component(ctype, name, p1, p2, number=0):
+
+    return {
+        "type": ctype,
+        "name": name,
+        "p1": p1,
+        "p2": p2,
+        "value": 0.0,           # V [V], I [A], R [Ohm], L [H], C [F]
+        "wave": new_wave(),     # V, I
+        "turns": 100.0,         # coil
+        "resistance": 0.0,      # coil
+        "number": number,       # coil (Elmer component number)
+        "closed": True,         # coil: isClosed()
+        "open": [1, 2],         # coil: isOpen(a, b) when it is not closed
+        "sector": "",           # coil: symmetry sector ('' = the general one)
+        "start": "",            # 3D open coil: Start face (entity object)
+        "end": "",              # 3D open coil: End face (entity object)
+        "area": "",             # 3D closed coil: electrode area (Ae)
+        "entities": [],         # coil: entity object names
+    }
+
+
+def default_cage():
+
+    return {
+        "enabled": False,
+        "entities": [],         # entity object names, in the order of the bars
+        "ns": 1,                # number of slices
+        "antiperiodic": True,   # symmetry sector (False: periodic)
+        "ctype": "Stranded",
+        "R_er": 0.0,            # end ring resistance of one bar segment
+        "L_er": 0.0,            # end ring inductance of one bar segment
+        "write_er": True,       # write R_er / L_er at the top of the file
+    }
+
+
+def cage_count(data):
+    """Number of cage bars (= cage components 1..N), 0 if inactive."""
+
+    cage = data.get("cage", {})
+
+    return len(cage.get("entities", [])) if cage.get("enabled") else 0
+
+
+def load_circuit_data(doc):
+
+    obj = doc.getObject(CIRCUIT_OBJECT)
+
+    data = {"circuits": []}
+
+    if obj is not None and "CircuitData" in obj.PropertiesList:
+
+        try:
+            loaded = json.loads(obj.CircuitData)
+
+            if "circuits" in loaded:
+                data = loaded
+
+        except Exception:
+            pass
+
+    cage = default_cage()
+    cage.update(data.get("cage", {}))
+    data["cage"] = cage
+
+    sector = {"enabled": False, "value": 4}
+    sector.update(data.get("sector", {}))
+    data["sector"] = sector
+
+    for circ in data["circuits"]:
+        for c in circ["components"]:
+            w = new_wave()
+            w.update(c.get("wave", {}))
+            c["wave"] = w
+            c.setdefault("sector", "")
+            c.setdefault("open", [1, 2])
+            c.setdefault("start", "")
+            c.setdefault("end", "")
+            c.setdefault("area", "")
+
+    data.setdefault("is3d", False)
+
+    return data
+
+
+def save_circuit_data(doc, data):
+
+    obj = doc.getObject(CIRCUIT_OBJECT)
+
+    if obj is None:
+
+        obj = doc.addObject("App::FeaturePython", CIRCUIT_OBJECT)
+
+        obj.addProperty(
+            "App::PropertyString", "CircuitData", "Elmer",
+            "Circuit definition (JSON)"
+        )
+
+        obj.Label = "Circuits"
+
+        get_group(doc).addObject(obj)
+
+    obj.CircuitData = json.dumps(data)
+
+
+def all_coil_numbers(data):
+
+    return [
+        c["number"]
+        for circ in data["circuits"]
+        for c in circ["components"]
+        if c["type"] == "Coil"
+    ]
+
+
+def coil_entity_usage(data, exclude=None):
+    """{entity object name: 'component name'} for all coils."""
+
+    usage = {}
+
+    for circ in data["circuits"]:
+        for c in circ["components"]:
+
+            if c["type"] != "Coil" or c is exclude:
+                continue
+
+            for e in c["entities"]:
+                usage[e] = c["name"]
+
+    for e in data.get("cage", {}).get("entities", []):
+        usage.setdefault(e, "rotor cage")
+
+    return usage
+
+
+# ------------------------------------------------------------
+# CIRCUITS: validation and script
+# ------------------------------------------------------------
+
+def validate_circuits(data):
+    """Returns a list of error messages."""
+
+    errors = []
+
+    nob = cage_count(data)
+
+    if not data["circuits"]:
+        return [] if nob else ["There is no circuit."]
+
+    names = {}
+    numbers = {}
+    entity_use = {}
+    face_use = {}
+
+    for ci, circ in enumerate(data["circuits"], start=1):
+
+        if not circ["components"]:
+            errors.append("Circuit %d (%s) has no component." % (ci, circ["name"]))
+            continue
+
+        pins = set()
+
+        for c in circ["components"]:
+
+            nm = c["name"]
+
+            if not nm.strip():
+                errors.append("Circuit %d: a component has no name." % ci)
+                continue
+
+            v = py_name(nm)
+
+            if v in RESERVED or keyword.iskeyword(v):
+                errors.append(
+                    "Component name '%s' is reserved, please rename it." % nm
+                )
+
+            if v in names:
+                errors.append("Duplicate component name: " + nm)
+
+            names[v] = True
+
+            pins.add(c["p1"])
+            pins.add(c["p2"])
+
+            if c["p1"] == c["p2"]:
+                errors.append("'%s': both pins are the same node." % nm)
+
+            if c["type"] in ("V", "I"):
+
+                w = c["wave"]
+
+                if w["mode"] == "sine" and not (
+                        w["amp"].strip() and w["freq"].strip()):
+                    errors.append(
+                        "'%s': the sine wave needs an amplitude and a "
+                        "frequency." % nm
+                    )
+
+                if w["mode"] == "matc" and not w["expr"].strip():
+                    errors.append(
+                        "'%s': the MATC expression is empty." % nm
+                    )
+
+            if c["type"] == "Coil":
+
+                own = str(c.get("sector", "")).strip()
+
+                if own != "" and not re.fullmatch(r"\d+", own):
+                    errors.append(
+                        "Coil '%s': the sector must be a whole number "
+                        "(or empty = the general sector)." % nm
+                    )
+
+                if not c["closed"] and any(
+                        int(b) < 0 for b in c.get("open", [1, 2])):
+                    errors.append(
+                        "Coil '%s': the open bands must be >= 0." % nm
+                    )
+
+                if data.get("is3d") and not c["closed"]:
+
+                    if not c.get("start") or not c.get("end"):
+                        errors.append(
+                            "Coil '%s' is open: choose its Start and End "
+                            "faces (3D)." % nm
+                        )
+                    elif c["start"] == c["end"]:
+                        errors.append(
+                            "Coil '%s': Start and End are the same face."
+                            % nm
+                        )
+
+                    for key in ("start", "end"):
+                        e = c.get(key)
+                        if e:
+                            if e in face_use and face_use[e] != nm:
+                                errors.append(
+                                    "A face is the terminal of two coils: "
+                                    "'%s' and '%s'." % (face_use[e], nm))
+                            face_use[e] = nm
+
+                if nob and c["number"] <= nob:
+                    errors.append(
+                        "Coil '%s' has number %d, but 1..%d are used by "
+                        "the rotor cage bars (press 'Renumber coils')."
+                        % (nm, c["number"], nob)
+                    )
+
+                if not c["entities"]:
+                    errors.append("Coil '%s' has no entity assigned." % nm)
+
+                if c["number"] in numbers:
+                    errors.append(
+                        "Coils '%s' and '%s' have the same number %d."
+                        % (numbers[c["number"]], nm, c["number"])
+                    )
+
+                numbers[c["number"]] = nm
+
+                for e in c["entities"]:
+                    if e in entity_use and entity_use[e] != nm:
+                        errors.append(
+                            "An entity is used by two coils: '%s' and '%s'."
+                            % (entity_use[e], nm)
+                        )
+                    entity_use[e] = nm
+
+        if circ["ref_node"] not in pins:
+            errors.append(
+                "Circuit %d (%s): the reference node %d is not used by "
+                "any component." % (ci, circ["name"], circ["ref_node"])
+            )
+
+    return errors
+
+
+def source_value(c):
+    """Number given to the builder for a V / I source."""
+
+    w = c.get("wave", new_wave())
+
+    if w["mode"] == "dc":
+        return c["value"]
+
+    if w["mode"] == "sine":
+        try:
+            return float(w["amp"])
+        except ValueError:
+            return 0.0
+
+    return 0.0
+
+
+def wrap_expr(text):
+    """Parentheses around anything that is not a number or a name."""
+
+    text = text.strip()
+
+    if re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*|[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?",
+            text):
+        return text
+
+    return "(" + text + ")"
+
+
+def wave_expression(w):
+    """MATC expression of tx (time) of a waveform, or None for DC."""
+
+    if w["mode"] == "sine":
+
+        amp = wrap_expr(w["amp"] or "0")
+        freq = wrap_expr(w["freq"] or "0")
+        phase = w["phase"].strip() or "0"
+
+        expr = "%s*sin(2*pi*%s*tx" % (amp, freq)
+
+        try:
+            p = float(phase)
+
+            if p != 0:
+                expr += " %s %s*pi/180" % ("-" if p < 0 else "+", fmt(abs(p)))
+
+        except ValueError:
+            expr += " + %s*pi/180" % wrap_expr(phase)
+
+        return expr + ")"
+
+    if w["mode"] == "matc":
+        return w["expr"].replace('"', "").strip()
+
+    return None
+
+
+def wave_lines(c):
+    """
+    Lines (no indent) that replace the <name>_Source entry of the builder
+    in Body Force 1, or None when the builder's own line is kept.
+        DC / phasor:   Vs1_Source Re = Real $ 310*cos(0)
+                       Vs1_Source Im = Real $ 310*sin(0)
+        sine / MATC:   Vs1_Source = Variable time
+                         Real MATC "..."
+    """
+
+    w = c.get("wave", new_wave())
+
+    name = c["name"]
+
+    if w["mode"] == "dc":
+
+        im = w.get("im", "").strip()
+
+        if not im:
+            return None
+
+        re_part = w.get("re", "").strip() or fmt(c["value"])
+
+        return [
+            "%s_Source Re = Real $ %s" % (name, re_part),
+            "%s_Source Im = Real $ %s" % (name, im),
+        ]
+
+    expr = wave_expression(w)
+
+    if expr:
+        return [
+            "%s_Source = Variable time" % name,
+            '  Real MATC "%s"' % expr,
+        ]
+
+    return None
+
+
+def source_waves(data):
+    """{component name: replacement lines} of the V / I sources."""
+
+    result = {}
+
+    for circ in data["circuits"]:
+        for c in circ["components"]:
+
+            if c["type"] not in ("V", "I"):
+                continue
+
+            lines = wave_lines(c)
+
+            if lines:
+                result[c["name"]] = lines
+
+    return result
+
+
+def sources_text(sources):
+    """Lines for the Body Force of the circuit sources."""
+
+    L = [
+        "! Source waveforms: they replace the <name>_Source entries in the "
+        "Body Force of circuit.definitions"
+    ]
+
+    for name, lines in sources.items():
+        L += ["  " + line for line in lines]
+
+    return "\n".join(L) + "\n"
+
+
+def indent_width(line):
+
+    e = line.expandtabs(4)
+
+    return len(e) - len(e.lstrip(" "))
+
+
+def patch_sources(text, sources):
+    """
+    Replace the <name>_Source entries (with their continuation lines, in
+    any of the forms  'Vs1_Source = Variable "time"' + 'Real MATC "Vs1"',
+    'Vs1_Source Re = ...', 'Vs1_Source Im = ...') by the new lines.
+    Returns (new text, patched names, names not found).
+    """
+
+    lines = text.split("\n")
+
+    patched = []
+    missing = []
+
+    for name, new_lines in sources.items():
+
+        key = re.compile(
+            r"^([ \t]*)%s_Source(?:[ \t]+(?:Re|Im))?[ \t]*=" % re.escape(name),
+            re.I
+        )
+
+        out = []
+        found = False
+        done = False
+        i = 0
+
+        while i < len(lines):
+
+            m = key.match(lines[i])
+
+            if m:
+
+                found = True
+
+                base = indent_width(lines[i])
+
+                j = i + 1
+
+                # the continuation lines are more indented
+                while j < len(lines) and lines[j].strip() \
+                        and indent_width(lines[j]) > base:
+                    j += 1
+
+                if not done:
+                    out.extend(m.group(1) + l for l in new_lines)
+                    done = True
+
+                i = j
+                continue
+
+            out.append(lines[i])
+            i += 1
+
+        lines = out
+
+        (patched if found else missing).append(name)
+
+    return "\n".join(lines), patched, missing
+
+
+def cage_text(nob, bodies, ns=1, antiperiodic=1, cn=4, ctype="Stranded"):
+    """
+    Circuit equations of a cage winding (periodic / antiperiodic sector).
+    Based on the generator of P. Ponomarev (2016, v1.3). The only change:
+    the body number of every bar is given explicitly in 'bodies' (in the
+    order of the bars) instead of 'boffset + bar - 1'.
+
+    Bars are Elmer components 1..nob, in the order of 'bodies'; bar 1 and
+    bar nob are the bars closest to the periodic boundaries.
+    """
+
+    barstxt = ""
+
+    for nbar in range(1, nob + 1):
+        s = "Component " + str(nbar) + "\n" + \
+            "  Name = String RB" + str(nbar) + "\n" + \
+            "  Body = Integer " + str(bodies[nbar - 1]) + "\n" + \
+            "  Coil Type = String " + ctype + "\n" + \
+            "  Number of Turns = Real 1" + "\n" + \
+            "End" + "\n\n"
+        barstxt = barstxt + s
+
+    s = "!----------------------------------------------------------\n" + \
+        "! Equations for " + str(nob) + " rotor bars\n" + \
+        "!----------------------------------------------------------\n\n" + \
+        "$ C." + str(cn) + ".source.1 = 0\n\n" + \
+        "! init matrices of Ax' + Bx = Source\n" + \
+        "$ C." + str(cn) + ".variables = " + str(nob*3*2) + "\n" + \
+        "$ C." + str(cn) + ".perm = zeros(" + str(nob*3*2) + ")\n" + \
+        "$ C." + str(cn) + ".A = zeros(" + str(nob*3*2) + ", " + str(nob*3*2) + ")\n" + \
+        "$ C." + str(cn) + ".B = zeros(" + str(nob*3*2) + ", " + str(nob*3*2) + ")\n" + \
+        "$ C." + str(cn) + ".Mre = zeros(" + str(nob*3*2) + ", " + str(nob*3*2) + ")\n" + \
+        "$ C." + str(cn) + ".Mim = zeros(" + str(nob*3*2) + ", " + str(nob*3*2) + ")\n" + \
+        "! define circuit variables\n\n"
+
+    barstxt = barstxt + s
+
+    for nbar in range(0, nob):
+        s = "$ C." + str(cn) + ".name." + str(nbar*6 + 1) + " = \"i_component(" + str(nbar+1) + ")\"\n" + \
+            "$ C." + str(cn) + ".name." + str(nbar*6 + 2) + " = \"v_component(" + str(nbar+1) + ")\"\n" + \
+            "$ C." + str(cn) + ".name." + str(nbar*6 + 3) + " = \"i_r" + str(nbar+1) + "\"\n" + \
+            "$ C." + str(cn) + ".name." + str(nbar*6 + 4) + " = \"v_r" + str(nbar+1) + "\"\n" + \
+            "$ C." + str(cn) + ".name." + str(nbar*6 + 5) + " = \"i_l" + str(nbar+1) + "\"\n" + \
+            "$ C." + str(cn) + ".name." + str(nbar*6 + 6) + " = \"v_l" + str(nbar+1) + "\"\n\n\n"
+
+        barstxt = barstxt + s
+
+    # Kirchoff voltage law
+
+    s = "! Kirchoff voltage law\n\n"
+    barstxt = barstxt + s
+
+    for nbar in range(0, nob - 1):
+        s = "!Bar" + str(nbar+1) + "\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+2) + "," + str(nbar*6+1) + ") = 1/" + str(ns) + "\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+2) + "," + str(nbar*6+3) + ") = 1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+2) + "," + str(nbar*6+5) + ") = -1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+2) + "," + str(nbar*6+7) + ") = -1/" + str(ns) + "\n\n"
+        barstxt = barstxt + s
+
+    # last bar includes the periodicity definition
+    s = "!Bar" + str(nob) + "\n" + \
+        "$ C." + str(cn) + ".B(" + str((nob-1)*6+2) + "," + str((nob-1)*6+1) + ") = 1/" + str(ns) + "\n" + \
+        "$ C." + str(cn) + ".B(" + str((nob-1)*6+2) + "," + str((nob-1)*6+3) + ") = 1\n" + \
+        "$ C." + str(cn) + ".B(" + str((nob-1)*6+2) + "," + str((nob-1)*6+5) + ") = -1\n" + \
+        "$ C." + str(cn) + ".B(" + str((nob-1)*6+2) + "," + str(1) + ") = " + str(1 if antiperiodic == 1 else -1) + "/" + str(ns) + "\n\n\n"
+    barstxt = barstxt + s
+
+    # Kirchoff current law
+
+    s = "! Kirchoff current law\n\n"
+    barstxt = barstxt + s
+
+    # bar 1 knots contain the periodicity information
+
+    s = "!Bar" + str(1) + " right knot\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+0) + "," + str(0+0) + ") = 1\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+0) + "," + str(nob*6-(2 if antiperiodic == 1 else 4)) + ") = 1\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+0) + "," + str(0+2) + ") = -1\n" + \
+        "!Bar" + str(1) + " left knot\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+4) + "," + str(0+4) + ") = -1\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+4) + "," + str(nob*6-(4 if antiperiodic == 1 else 2)) + ") = 1\n" + \
+        "$ C." + str(cn) + ".B(" + str(0+4) + "," + str(0+0) + ") = -1\n\n"
+    barstxt = barstxt + s
+
+    # other bars are composed similarly
+
+    for nbar in range(1, nob):
+        s = "!Bar" + str(nbar+1) + " right knot\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+0) + "," + str(nbar*6+0) + ") = 1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+0) + "," + str(nbar*6-4) + ") = 1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+0) + "," + str(nbar*6+2) + ") = -1\n" + \
+            "!Bar" + str(nbar+1) + " left knot\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+4) + "," + str(nbar*6+4) + ") = -1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+4) + "," + str(nbar*6-2) + ") = 1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+4) + "," + str(nbar*6+0) + ") = -1\n\n"
+        barstxt = barstxt + s
+
+    # Elemental equations (R and L of the end rings)
+
+    s = "! Elemental equations\n\n"
+    barstxt = barstxt + s
+
+    for nbar in range(0, nob):
+        s = "$ C." + str(cn) + ".B(" + str(nbar*6+3) + "," + str(nbar*6+3) + ") = -1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+3) + "," + str(nbar*6+2) + ") = R_er\n" + \
+            "$ C." + str(cn) + ".A(" + str(nbar*6+3) + "," + str(nbar*6+2) + ") = L_er\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+5) + "," + str(nbar*6+5) + ") = -1\n" + \
+            "$ C." + str(cn) + ".B(" + str(nbar*6+5) + "," + str(nbar*6+4) + ") = R_er\n" + \
+            "$ C." + str(cn) + ".A(" + str(nbar*6+5) + "," + str(nbar*6+4) + ") = L_er\n\n"
+
+        barstxt = barstxt + s
+
+    return barstxt
+
+
+CIRCUIT_COUNT_PATTERN = re.compile(
+    r"^([ \t]*\$?[ \t]*Circuits[ \t]*=[ \t]*(?:Integer[ \t]+)?)(\d+)",
+    re.M | re.I
+)
+
+
+def patch_circuit_count(text, total):
+    """
+    Set the number of circuits in circuit.definitions ('$ Circuits = N').
+    Returns (new text, old number or None if the line was not found).
+    """
+
+    m = CIRCUIT_COUNT_PATTERN.search(text)
+
+    if not m:
+        return text, None
+
+    return text[:m.start(2)] + str(total) + text[m.end(2):], int(m.group(2))
+
+
+RESISTANCE_PATTERN = re.compile(
+    r"^([ \t]*Resistance[ \t]*=[ \t]*(?:Real[ \t]+)?)[-+0-9.eE]+",
+    re.M | re.I
+)
+
+
+def patch_coil_resistance(text, coils):
+    """
+    The circuit builder writes the resistance of the coils as 0: put the
+    real value in the 'Component N' sections.
+    coils: [(component number, name, resistance)]
+    Returns (new text, patched names, names not found).
+    """
+
+    patched = []
+    missing = []
+
+    for number, name, resistance in coils:
+
+        if resistance == 0:
+            continue
+
+        block = re.compile(
+            r"(^[ \t]*Component[ \t]+%d[ \t]*\r?\n)(.*?)(^[ \t]*End\b)"
+            % number,
+            re.M | re.S | re.I
+        )
+
+        m = block.search(text)
+
+        if not m:
+            missing.append(name)
+            continue
+
+        body = m.group(2)
+
+        if RESISTANCE_PATTERN.search(body):
+
+            body = RESISTANCE_PATTERN.sub(
+                lambda mm: mm.group(1) + fmt(resistance), body, count=1
+            )
+
+        else:
+
+            indent = re.match(r"[ \t]*", body).group(0) or "  "
+
+            body = body.rstrip("\n") + "\n%sResistance = Real %s\n" % (
+                indent, fmt(resistance)
+            )
+
+        text = text[:m.start(2)] + body + text[m.end(2):]
+
+        patched.append(name)
+
+    return text, patched, missing
+
+
+VOLTAGE_FACTOR_PATTERN = re.compile(
+    r"^([ \t]*Circuit Equation Voltage Factor[ \t]*=[ \t]*).*$", re.M | re.I)
+
+ELECTRODE_AREA_PATTERN = re.compile(
+    r"^([ \t]*Electrode Area[ \t]*=[ \t]*).*$", re.M | re.I)
+
+
+def patch_3d_coils(text, coils):
+    """
+    3D coils (CoilSolver + WhitneyAV): in the 'Component N' sections
+        Coil Use W Vector = Logical True
+        W Vector Variable Name = String CoilCurrent e
+        Circuit Equation Voltage Factor = Real $ 1/Ns_<name>
+        Electrode Area = Real $ Ae_<name>          (closed coils)
+    and the variables $ Ns_<name> (= symmetry sector) / $ Ae_<name> before.
+    coils: [{"number", "name", "closed", "ns", "area"}]
+    Returns (new text, patched names, names not found, notes).
+    """
+
+    patched, missing, notes, variables = [], [], [], []
+
+    for c in coils:
+
+        var = py_name(c["name"])
+
+        block = re.compile(
+            r"(^[ \t]*Component[ \t]+%d[ \t]*\r?\n)(.*?)(^[ \t]*End\b)"
+            % c["number"], re.M | re.S | re.I)
+
+        m = block.search(text)
+
+        if not m:
+            missing.append(c["name"])
+            continue
+
+        body = m.group(2)
+
+        indent = re.match(r"[ \t]*", body).group(0) or "  "
+
+        if not re.search(r"Coil Use W Vector", body, re.I):
+            body = body.rstrip("\n") + "\n%sCoil Use W Vector = Logical True\n" % indent
+
+        if not re.search(r"W Vector Variable Name", body, re.I):
+            body = body.rstrip("\n") + \
+                "\n%sW Vector Variable Name = String CoilCurrent e\n" % indent
+
+        factor = "Real $ 1/Ns_%s" % var
+
+        if VOLTAGE_FACTOR_PATTERN.search(body):
+            body = VOLTAGE_FACTOR_PATTERN.sub(
+                lambda mm: mm.group(1) + factor, body, 1)
+        else:
+            body = body.rstrip("\n") + \
+                "\n%sCircuit Equation Voltage Factor = %s\n" % (indent, factor)
+
+        if "$ Ns_%s " % var not in text and "$ Ns_%s=" % var not in text:
+            variables.append("$ Ns_%s = %d" % (var, max(1, int(c["ns"]))))
+
+        if c["closed"]:
+
+            area = "Real $ Ae_%s" % var
+
+            if ELECTRODE_AREA_PATTERN.search(body):
+                body = ELECTRODE_AREA_PATTERN.sub(
+                    lambda mm: mm.group(1) + area, body, 1)
+            else:
+                body = body.rstrip("\n") + \
+                    "\n%sElectrode Area = %s\n" % (indent, area)
+
+            if str(c.get("area", "")).strip():
+                variables.append("$ Ae_%s = %s" % (var, c["area"].strip()))
+            else:
+                notes.append(
+                    "Closed coil %s: define  Ae_%s  (electrode area) in "
+                    "your sif, or type it in the 'Area Ae' column."
+                    % (c["name"], var))
+
+        text = text[:m.start(2)] + body + text[m.end(2):]
+
+        patched.append(c["name"])
+
+    if variables:
+        text = ("! variables of the 3D coils (ElmerExcitation)\n"
+                + "\n".join(variables) + "\n\n" + text)
+
+    return text, patched, missing, notes
+
+
+def coil_sector(c, general):
+    """Symmetry sector of a coil: its own value, or the general one."""
+
+    own = str(c.get("sector", "")).strip()
+
+    if own != "":
+
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+
+    if general and general.get("enabled"):
+        return int(general.get("value", 0))
+
+    return 0
+
+
+def comp_script_lines(c, ids, general_sector=None, is3d=False,
+                      terminals=(0, 0)):
+    """terminals = (start id, end id) of the faces of a 3D open coil."""
+
+    var = py_name(c["name"])
+
+    t = c["type"]
+
+    if t in ("V", "I", "R", "L", "C"):
+
+        value = source_value(c) if t in ("V", "I") else c["value"]
+
+        return [
+            '%s = %s("%s", %d, %d, %s)'
+            % (var, t, c["name"], c["p1"], c["p2"], fmt(value))
+        ]
+
+    lines = [
+        '%s = ElmerComponent("%s", %d, %d, %d, [%s])'
+        % (var, c["name"], c["p1"], c["p2"], c["number"],
+           ", ".join(str(i) for i in ids)),
+        "%s.stranded(%s, %s)"
+        % (var, fmt(c["turns"]), fmt(c["resistance"])),
+    ]
+
+    if c["closed"]:
+
+        lines.append("%s.isClosed()" % var)
+
+    elif is3d:
+
+        # isOpen(end, start): the boundary numbers of the mesh
+        lines.append("%s.isOpen(%s,%s)" % (var, terminals[1], terminals[0]))
+
+    else:
+
+        a, b = (list(c.get("open", [1, 2])) + [1, 2])[:2]
+
+        lines.append("%s.isOpen(%d,%d)" % (var, a, b))
+
+    if is3d:
+        lines.append("%s.is3D()" % var)
+
+    sector = coil_sector(c, general_sector)
+
+    if sector > 0:
+        lines.append("%s.sector = %d" % (var, sector))
+
+    return lines
+
+
+def build_script(data, resolver, builder_dir, output_path,
+                 terminal_resolver=None):
+    """
+    Python script in the style of the elmer_circuitbuilder template.
+    resolver(entity object name) -> body id (or a placeholder for the
+    preview).
+    """
+
+    L = []
+
+    L.append("# Generated by ElmerExcitation.FCMacro")
+    L.append("import sys")
+
+    if builder_dir:
+        L.append("sys.path.insert(0, r\"%s\")" % builder_dir)
+
+    L.append("from elmer_circuitbuilder import *")
+    L.append("")
+    L.append("def main():")
+    L.append("    output_file = r\"%s\"" % output_path)
+    L.append("    c = number_of_circuits(%d)" % len(data["circuits"]))
+    L.append("")
+
+    for ci, circ in enumerate(data["circuits"], start=1):
+
+        L.append("    # " + "=" * 40)
+        L.append("    # CIRCUIT %d: %s" % (ci, circ["name"]))
+        L.append("    # " + "=" * 40)
+        L.append("    c[%d].ref_node = %d" % (ci, circ["ref_node"]))
+
+        for comp in circ["components"]:
+
+            ids = [resolver(e) for e in comp["entities"]] \
+                if comp["type"] == "Coil" else []
+
+            is3d = bool(data.get("is3d"))
+
+            terms = (0, 0)
+
+            if is3d and comp["type"] == "Coil" and not comp["closed"] \
+                    and terminal_resolver is not None:
+                terms = (terminal_resolver(comp["start"]),
+                         terminal_resolver(comp["end"]))
+
+            for line in comp_script_lines(
+                    comp, ids, data.get("sector"), is3d, terms):
+                L.append("    " + line)
+
+        names = ", ".join(py_name(c["name"]) for c in circ["components"])
+
+        L.append("    c[%d].components.append([%s])" % (ci, names))
+        L.append("")
+
+    L.append("    generate_elmer_circuits(c, output_file)")
+    L.append("    print(\"Generated:\", output_file)")
+    L.append("    return 0")
+    L.append("")
+    L.append("if __name__ == \"__main__\":")
+    L.append("    sys.exit(main() or 0)")
+
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------
+# ENTITY PICKER DIALOG
+# ------------------------------------------------------------
+
+class EntityPicker(QtWidgets.QDialog):
+
+    def __init__(self, parent, title, entities, selected, usage):
+
+        super().__init__(parent)
+
+        self.setWindowTitle(title)
+        self.setMinimumSize(420, 520)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter (e.g. slot)")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        all_b = QtWidgets.QPushButton("Tick shown")
+        all_b.clicked.connect(lambda: self.tick_shown(True))
+
+        none_b = QtWidgets.QPushButton("Untick shown")
+        none_b.clicked.connect(lambda: self.tick_shown(False))
+
+        row.addWidget(self.filter, 1)
+        row.addWidget(all_b)
+        row.addWidget(none_b)
+
+        lay.addLayout(row)
+
+        self.list = QtWidgets.QListWidget()
+
+        for e in entities:
+
+            text = entity_label(e)
+
+            if e.Name in usage and e.Name not in selected:
+                text += "      (used: %s)" % usage[e.Name]
+
+            item = QtWidgets.QListWidgetItem(text)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked if e.Name in selected
+                else QtCore.Qt.Unchecked
+            )
+            item.setData(QtCore.Qt.UserRole, e.Name)
+
+            self.list.addItem(item)
+
+        self.list.currentItemChanged.connect(self.highlight)
+
+        lay.addWidget(self.list, 1)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        lay.addWidget(buttons)
+
+    def apply_filter(self):
+
+        text = self.filter.text().strip().lower()
+
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def tick_shown(self, state):
+
+        for i in range(self.list.count()):
+
+            item = self.list.item(i)
+
+            if not item.isHidden():
+                item.setCheckState(
+                    QtCore.Qt.Checked if state else QtCore.Qt.Unchecked
+                )
+
+    def highlight(self, current, previous):
+
+        if current is None:
+            return
+
+        try:
+
+            ent = App.ActiveDocument.getObject(
+                current.data(QtCore.Qt.UserRole)
+            )
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+    def selected_names(self):
+
+        return [
+            self.list.item(i).data(QtCore.Qt.UserRole)
+            for i in range(self.list.count())
+            if self.list.item(i).checkState() == QtCore.Qt.Checked
+        ]
+
+
+# ------------------------------------------------------------
+# SMALL WIDGETS / DIALOGS
+# ------------------------------------------------------------
+
+class SciEdit(QtWidgets.QLineEdit):
+    """Number field that accepts / shows scientific notation."""
+
+    def __init__(self, value=0.0):
+
+        super().__init__()
+
+        v = QtGui.QDoubleValidator()
+        v.setNotation(QtGui.QDoubleValidator.ScientificNotation)
+        v.setLocale(QtCore.QLocale.c())
+
+        self.setValidator(v)
+        self.setValue(value)
+
+    def value(self):
+
+        try:
+            return float(self.text().replace(",", "."))
+        except ValueError:
+            return 0.0
+
+    def setValue(self, v):
+        self.setText("%.8g" % v)
+
+
+class WaveformDialog(QtWidgets.QDialog):
+    """Waveform of a V / I source: DC / phasor (Re + Im), sine or MATC."""
+
+    def __init__(self, parent, name, wave, dc_text):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Source waveform: " + name)
+        self.setMinimumWidth(560)
+
+        self.name = name
+        self.dc_text = dc_text
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        self.mode = QtWidgets.QComboBox()
+
+        for key, label in WAVE_MODES:
+            self.mode.addItem(label, key)
+
+        self.mode.setCurrentIndex(max(0, self.mode.findData(wave["mode"])))
+
+        lay.addWidget(self.row("Type:", self.mode))
+
+        # DC / phasor
+        self.re = QtWidgets.QLineEdit(wave.get("re", ""))
+        self.re.setPlaceholderText("empty = the Value of the table")
+        self.im = QtWidgets.QLineEdit(wave.get("im", ""))
+        self.im.setPlaceholderText(
+            "empty = plain DC; a value (even 0) = Re / Im lines"
+        )
+
+        self.re_row = self.row("Re (real part):", self.re)
+        self.im_row = self.row("Im (imaginary part):", self.im)
+
+        lay.addWidget(self.re_row)
+        lay.addWidget(self.im_row)
+
+        # amplitude / frequency / phase (sine, and the Re / Im helper)
+        self.amp = QtWidgets.QLineEdit(wave["amp"])
+        self.freq = QtWidgets.QLineEdit(wave["freq"])
+        self.phase = QtWidgets.QLineEdit(wave["phase"])
+
+        self.amp.setToolTip("Number or expression, e.g. 220*sqrt(2)")
+        self.freq.setToolTip("Number or variable of the sif, e.g. 50 or f")
+        self.phase.setToolTip("Degrees, e.g. -120, or an expression")
+
+        self.amp_row = self.row("Amplitude [V or A]:", self.amp)
+        self.freq_row = self.row("Frequency [Hz]:", self.freq)
+        self.phase_row = self.row("Phase shift [deg]:", self.phase)
+
+        lay.addWidget(self.amp_row)
+        lay.addWidget(self.freq_row)
+        lay.addWidget(self.phase_row)
+
+        self.fill_button = QtWidgets.QPushButton(
+            "Fill Re / Im from the amplitude and the phase"
+        )
+        self.fill_button.clicked.connect(self.fill_phasor)
+
+        lay.addWidget(self.fill_button)
+
+        # MATC
+        self.expr = QtWidgets.QLineEdit(wave["expr"])
+        self.expr_row = self.row("MATC expression of tx:", self.expr)
+
+        lay.addWidget(self.expr_row)
+
+        self.hint = QtWidgets.QLabel("")
+        self.hint.setWordWrap(True)
+        lay.addWidget(self.hint)
+
+        self.preview = QtWidgets.QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setMaximumHeight(90)
+        self.preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        lay.addWidget(self.preview)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        lay.addWidget(buttons)
+
+        for w in (self.re, self.im, self.amp, self.freq, self.phase,
+                  self.expr):
+            w.textChanged.connect(self.refresh_preview)
+
+        self.mode.currentIndexChanged.connect(self.refresh_preview)
+
+        self.refresh_preview()
+
+    def row(self, label, widget):
+
+        box = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+
+        lab = QtWidgets.QLabel(label)
+        lab.setMinimumWidth(170)
+
+        h.addWidget(lab)
+        h.addWidget(widget, 1)
+
+        return box
+
+    def fill_phasor(self):
+        """Re = A*cos(phase), Im = A*sin(phase)."""
+
+        amp = wrap_expr(self.amp.text() or "0")
+
+        phase = self.phase.text().strip() or "0"
+
+        angle = "0" if phase in ("0", "0.0") else "%s*pi/180" % wrap_expr(phase)
+
+        self.re.setText("%s*cos(%s)" % (amp, angle))
+        self.im.setText("%s*sin(%s)" % (amp, angle))
+
+    def result_wave(self):
+
+        return {
+            "mode": self.mode.currentData(),
+            "amp": self.amp.text().strip(),
+            "freq": self.freq.text().strip(),
+            "phase": self.phase.text().strip(),
+            "expr": self.expr.text().strip(),
+            "re": self.re.text().strip(),
+            "im": self.im.text().strip(),
+        }
+
+    def refresh_preview(self, *args):
+
+        mode = self.mode.currentData()
+
+        dc = (mode == "dc")
+        sine = (mode == "sine")
+
+        self.re_row.setVisible(dc)
+        self.im_row.setVisible(dc)
+        self.fill_button.setVisible(dc)
+        self.amp_row.setVisible(dc or sine)
+        self.phase_row.setVisible(dc or sine)
+        self.freq_row.setVisible(sine)
+        self.expr_row.setVisible(mode == "matc")
+
+        try:
+            value = float(self.dc_text)
+        except ValueError:
+            value = 0.0
+
+        lines = wave_lines({
+            "name": self.name, "value": value, "wave": self.result_wave()
+        })
+
+        if lines:
+
+            self.preview.setPlainText("\n".join(lines))
+
+            self.hint.setText(
+                "Written in the Body Force of the circuit in place of the "
+                "builder's line. Variables of the sif (f, pp, slip ...) can "
+                "be used."
+            )
+
+        else:
+
+            self.preview.setPlainText("")
+
+            self.hint.setText(
+                "Plain DC: the Value of the table (%s) is used. Give the "
+                "Im part for a harmonic (phasor) source." % self.dc_text
+            )
+
+
+class AssignPanel(QtWidgets.QGroupBox):
+    """Tick list: assigns Surface entities to the current object."""
+
+    def __init__(self, title, get_current, get_all, extra=None):
+
+        super().__init__(title)
+
+        self.get_current = get_current      # -> object or None
+        self.get_all = get_all              # -> all objects of the kind
+        self.extra = extra                  # entity -> suffix text
+        self.busy = False
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("Filter (e.g. slot)")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        all_b = QtWidgets.QPushButton("Assign all shown")
+        all_b.clicked.connect(lambda: self.bulk(True))
+
+        none_b = QtWidgets.QPushButton("Unassign all shown")
+        none_b.clicked.connect(lambda: self.bulk(False))
+
+        row.addWidget(self.filter, 1)
+        row.addWidget(all_b)
+        row.addWidget(none_b)
+
+        lay.addLayout(row)
+
+        self.list = QtWidgets.QListWidget()
+        self.list.itemChanged.connect(self.on_toggled)
+        self.list.currentItemChanged.connect(self.highlight)
+
+        lay.addWidget(self.list)
+
+    def refresh(self):
+
+        doc = App.ActiveDocument
+
+        objs = self.get_all()
+        current = self.get_current()
+
+        self.busy = True
+        self.list.clear()
+
+        for e in get_surface_entities(doc):
+
+            owner = cd_owner(e, objs)
+
+            text = entity_label(e)
+
+            if owner is not None and (
+                    current is None or owner.Name != current.Name):
+                text += "      ->  " + owner.Label
+
+            if self.extra:
+                text += self.extra(e)
+
+            item = QtWidgets.QListWidgetItem(text)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked
+                if (owner is not None and current is not None
+                    and owner.Name == current.Name)
+                else QtCore.Qt.Unchecked
+            )
+            item.setData(QtCore.Qt.UserRole, e.Name)
+
+            self.list.addItem(item)
+
+        self.busy = False
+
+        if self.list.count() == 0:
+            self.list.addItem(
+                "No Surface entities yet: create them with "
+                "ElmerEntities.FCMacro."
+            )
+            self.list.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.apply_filter()
+
+    def apply_filter(self):
+
+        text = self.filter.text().strip().lower()
+
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def on_toggled(self, item):
+
+        current = self.get_current()
+
+        if self.busy or current is None:
+            return
+
+        doc = App.ActiveDocument
+
+        ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+        if ent is None:
+            return
+
+        if item.checkState() == QtCore.Qt.Checked:
+            assign_cd(ent, current, self.get_all())
+        else:
+            unassign_cd(ent, current)
+
+    def bulk(self, assign):
+
+        current = self.get_current()
+
+        if current is None:
+            return
+
+        doc = App.ActiveDocument
+
+        objs = self.get_all()
+
+        for i in range(self.list.count()):
+
+            item = self.list.item(i)
+
+            if item.isHidden():
+                continue
+
+            ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+            if ent is None:
+                continue
+
+            if assign:
+                assign_cd(ent, current, objs)
+            else:
+                unassign_cd(ent, current)
+
+        self.refresh()
+
+    def highlight(self, current, previous):
+
+        if current is None:
+            return
+
+        try:
+
+            ent = App.ActiveDocument.getObject(
+                current.data(QtCore.Qt.UserRole)
+            )
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+class ExcitationDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Excitation")
+        self.setMinimumSize(1040, 700)
+
+        # current density state
+        self.cd_loaded = None
+        self.busy = False
+
+        # general body force state
+        self.bf_loaded = None
+
+        # circuit state
+        self.data = load_circuit_data(self.doc())
+        self.circ_index = -1
+        self.circ_loading = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Excitation")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        # project folder
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(QtWidgets.QLabel("Project folder:"))
+
+        self.project_dir = QtWidgets.QLineEdit(
+            default_project_dir(self.doc())
+        )
+        self.project_dir.editingFinished.connect(self.store_settings)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        row.addWidget(self.project_dir, 1)
+        row.addWidget(browse)
+
+        layout.addLayout(row)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        self.tabs.addTab(self.build_cd_tab(), "Current density")
+        self.tabs.addTab(self.build_circuit_tab(), "Circuits")
+        self.tabs.addTab(self.build_cage_tab(), "Rotor cage")
+        self.tabs.addTab(self.build_bf_tab(), "Body force")
+
+        self.tabs.currentChanged.connect(self.on_main_tab_changed)
+
+        layout.addWidget(self.tabs, 1)
+
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.clicked.connect(self.close)
+
+        layout.addWidget(close_button)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        self.refresh_cd_list()
+        self.refresh_circuit_list()
+        self.refresh_bf_list()
+        self.refresh_cage_table()
+
+    # --------------------------------------------------------
+
+    def on_main_tab_changed(self, index):
+
+        if index == 2:
+            self.refresh_cage_table()
+        elif index == 0:
+            self.refresh_cd_entities()
+
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+
+    def project_folder(self):
+
+        folder = os.path.expanduser(self.project_dir.text().strip())
+
+        if not folder:
+            raise RuntimeError("Please set the project folder.")
+
+        return folder
+
+    # --------------------------------------------------------
+
+    def store_settings(self):
+
+        grp = get_group(self.doc())
+
+        grp.ProjectDir = self.project_dir.text().strip()
+        grp.BuilderDir = self.builder_dir.text().strip()
+        grp.MeshNames = self.mesh_names.text().strip()
+
+        PREFS.SetString("BuilderDir", self.builder_dir.text().strip())
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_settings()
+
+    # ========================================================
+    # TAB 1: CURRENT DENSITY
+    # ========================================================
+
+    def build_cd_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        # left: list
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Current densities:"))
+
+        self.cd_list = QtWidgets.QListWidget()
+        self.cd_list.currentItemChanged.connect(self.on_cd_changed)
+        left.addWidget(self.cd_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("New", self.cd_new),
+            ("Duplicate", self.cd_duplicate),
+            ("Delete", self.cd_delete),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        # right: editor
+
+        right = QtWidgets.QVBoxLayout()
+
+        form = QtWidgets.QFormLayout()
+
+        self.cd_name = QtWidgets.QLineEdit()
+
+        self.cd_mode = QtWidgets.QComboBox()
+
+        for key, label in CD_MODES:
+            self.cd_mode.addItem(label, key)
+
+        self.cd_mode.currentIndexChanged.connect(self.on_cd_mode)
+
+        form.addRow("Name:", self.cd_name)
+        form.addRow("Type:", self.cd_mode)
+
+        right.addLayout(form)
+
+        self.cd_stack = QtWidgets.QStackedWidget()
+
+        # page 1: complex
+
+        p1 = QtWidgets.QWidget()
+        f1 = QtWidgets.QFormLayout(p1)
+        self.cd_re = self.spin(-1e6, 1e6, 4)
+        self.cd_im = self.spin(-1e6, 1e6, 4)
+        f1.addRow("Real part [A/mm2]:", self.cd_re)
+        f1.addRow("Imaginary part [A/mm2]:", self.cd_im)
+
+        # page 2: sine
+
+        p2 = QtWidgets.QWidget()
+        f2 = QtWidgets.QFormLayout(p2)
+        self.cd_amp = self.spin(-1e6, 1e6, 4)
+        self.cd_freq = self.spin(0, 1e9, 4)
+        self.cd_phase = self.spin(-3600, 3600, 3)
+        f2.addRow("Amplitude [A/mm2]:", self.cd_amp)
+        f2.addRow("Frequency [Hz]:", self.cd_freq)
+        f2.addRow("Phase shift [deg]:", self.cd_phase)
+
+        # page 3: matc
+
+        p3 = QtWidgets.QWidget()
+        f3 = QtWidgets.QVBoxLayout(p3)
+        self.cd_expr = QtWidgets.QLineEdit()
+        hint = QtWidgets.QLabel(
+            "MATC expression of tx (= time) giving the current density "
+            "in A/mm2, e.g.  5*sin(2*pi*50*tx - 2*pi/3).  It can use the "
+            "variables of the sif file (f, pp, slip ...)."
+        )
+        hint.setWordWrap(True)
+        f3.addWidget(self.cd_expr)
+        f3.addWidget(hint)
+        f3.addStretch(1)
+
+        self.cd_stack.addWidget(p1)
+        self.cd_stack.addWidget(p2)
+        self.cd_stack.addWidget(p3)
+
+        right.addWidget(self.cd_stack)
+
+        self.cd_reverse = QtWidgets.QCheckBox(
+            "Reverse direction (current into the page, -z)"
+        )
+
+        right.addWidget(self.cd_reverse)
+
+        for w in (self.cd_re, self.cd_im, self.cd_amp, self.cd_freq,
+                  self.cd_phase):
+            w.valueChanged.connect(self.update_cd_preview)
+
+        self.cd_expr.textChanged.connect(self.update_cd_preview)
+        self.cd_reverse.stateChanged.connect(self.update_cd_preview)
+        self.cd_name.textChanged.connect(self.update_cd_preview)
+
+        right.addWidget(QtWidgets.QLabel("Generated lines:"))
+
+        self.cd_preview = QtWidgets.QPlainTextEdit()
+        self.cd_preview.setReadOnly(True)
+        self.cd_preview.setMaximumHeight(90)
+        self.cd_preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        right.addWidget(self.cd_preview)
+
+        # entities
+
+        box = QtWidgets.QGroupBox(
+            "Entities that carry this current density"
+        )
+        blay = QtWidgets.QVBoxLayout(box)
+
+        frow = QtWidgets.QHBoxLayout()
+
+        self.cd_filter = QtWidgets.QLineEdit()
+        self.cd_filter.setPlaceholderText("Filter (e.g. slot)")
+        self.cd_filter.textChanged.connect(self.cd_apply_filter)
+
+        all_b = QtWidgets.QPushButton("Assign all shown")
+        all_b.clicked.connect(lambda: self.cd_bulk(True))
+
+        none_b = QtWidgets.QPushButton("Unassign all shown")
+        none_b.clicked.connect(lambda: self.cd_bulk(False))
+
+        frow.addWidget(self.cd_filter, 1)
+        frow.addWidget(all_b)
+        frow.addWidget(none_b)
+
+        blay.addLayout(frow)
+
+        self.cd_entities = QtWidgets.QListWidget()
+        self.cd_entities.itemChanged.connect(self.on_cd_entity_toggled)
+        self.cd_entities.currentItemChanged.connect(self.cd_highlight)
+
+        blay.addWidget(self.cd_entities)
+
+        right.addWidget(box, 1)
+
+        write_button = QtWidgets.QPushButton("Write current density files")
+        write_button.setMinimumHeight(34)
+        write_button.clicked.connect(self.write_cd_files)
+
+        right.addWidget(write_button)
+
+        main.addLayout(left, 1)
+        main.addLayout(right, 3)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def spin(self, lo, hi, decimals):
+
+        s = QtWidgets.QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setDecimals(decimals)
+
+        return s
+
+    # --------------------------------------------------------
+
+    def refresh_cd_list(self, select=None):
+
+        doc = self.doc()
+
+        self.cd_list.blockSignals(True)
+        self.cd_list.clear()
+
+        for o in get_cds(doc):
+            item = QtWidgets.QListWidgetItem(o.Label)
+            item.setData(QtCore.Qt.UserRole, o.Name)
+            self.cd_list.addItem(item)
+
+        self.cd_list.blockSignals(False)
+
+        target = select or self.cd_loaded
+
+        row = 0
+
+        for i in range(self.cd_list.count()):
+            if self.cd_list.item(i).data(QtCore.Qt.UserRole) == target:
+                row = i
+
+        self.cd_loaded = None
+
+        if self.cd_list.count():
+            self.cd_list.setCurrentRow(row)
+            self.on_cd_changed(self.cd_list.currentItem(), None)
+        else:
+            self.refresh_cd_entities()
+            self.update_cd_preview()
+
+    # --------------------------------------------------------
+
+    def on_cd_changed(self, current, previous):
+
+        if self.cd_loaded:
+            self.save_cd_loaded()
+
+        if current is None:
+            self.cd_loaded = None
+            self.refresh_cd_entities()
+            return
+
+        name = current.data(QtCore.Qt.UserRole)
+
+        obj = self.doc().getObject(name)
+
+        if obj is None:
+            return
+
+        self.cd_loaded = name
+
+        self.load_cd(cd_to_dict(obj))
+
+        self.refresh_cd_entities()
+
+    # --------------------------------------------------------
+
+    def load_cd(self, d):
+
+        self.busy = True
+
+        self.cd_name.setText(d["name"])
+
+        self.cd_mode.setCurrentIndex(
+            max(0, self.cd_mode.findData(d["mode"]))
+        )
+
+        self.cd_re.setValue(d["re"])
+        self.cd_im.setValue(d["im"])
+        self.cd_amp.setValue(d["amp"])
+        self.cd_freq.setValue(d["freq"])
+        self.cd_phase.setValue(d["phase"])
+        self.cd_expr.setText(d["expr"])
+        self.cd_reverse.setChecked(bool(d["reverse"]))
+
+        self.busy = False
+
+        self.cd_stack.setCurrentIndex(self.cd_mode.currentIndex())
+
+        self.update_cd_preview()
+
+    # --------------------------------------------------------
+
+    def read_cd(self):
+
+        d = new_cd()
+
+        d["name"] = clean_name(self.cd_name.text()) or "J"
+        d["mode"] = self.cd_mode.currentData()
+        d["re"] = self.cd_re.value()
+        d["im"] = self.cd_im.value()
+        d["amp"] = self.cd_amp.value()
+        d["freq"] = self.cd_freq.value()
+        d["phase"] = self.cd_phase.value()
+        d["expr"] = self.cd_expr.text()
+        d["reverse"] = self.cd_reverse.isChecked()
+
+        return d
+
+    # --------------------------------------------------------
+
+    def save_cd_loaded(self):
+
+        if not self.cd_loaded:
+            return
+
+        doc = self.doc()
+
+        obj = doc.getObject(self.cd_loaded)
+
+        if obj is None:
+            return
+
+        d = self.read_cd()
+
+        apply_cd(obj, d)
+
+        label = unique_cd_label(doc, d["name"], exclude=obj)
+
+        if label != obj.Label:
+
+            obj.Label = label
+
+            self.cd_list.blockSignals(True)
+
+            for i in range(self.cd_list.count()):
+                item = self.cd_list.item(i)
+                if item.data(QtCore.Qt.UserRole) == obj.Name:
+                    item.setText(label)
+
+            self.cd_list.blockSignals(False)
+
+            self.cd_name.setText(label)
+
+    # --------------------------------------------------------
+
+    def on_cd_mode(self):
+
+        self.cd_stack.setCurrentIndex(self.cd_mode.currentIndex())
+
+        self.update_cd_preview()
+
+    # --------------------------------------------------------
+
+    def update_cd_preview(self, *args):
+
+        if self.busy:
+            return
+
+        self.cd_preview.setPlainText(cd_text(self.read_cd()))
+
+    # --------------------------------------------------------
+
+    def cd_new(self):
+
+        self.save_cd_loaded()
+
+        obj = create_cd(self.doc(), new_cd("J"))
+
+        self.refresh_cd_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def cd_duplicate(self):
+
+        if not self.cd_loaded:
+            return
+
+        self.save_cd_loaded()
+
+        d = cd_to_dict(self.doc().getObject(self.cd_loaded))
+        d["name"] += "_copy"
+
+        obj = create_cd(self.doc(), d)
+
+        self.refresh_cd_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def cd_delete(self):
+
+        if not self.cd_loaded:
+            return
+
+        obj = self.doc().getObject(self.cd_loaded)
+
+        if obj is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete", "Delete '%s'?" % obj.Label
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.cd_loaded = None
+
+        self.doc().removeObject(obj.Name)
+
+        self.refresh_cd_list()
+
+    # --------------------------------------------------------
+
+    def refresh_cd_entities(self):
+
+        doc = self.doc()
+
+        cds = get_cds(doc)
+
+        current = doc.getObject(self.cd_loaded) if self.cd_loaded else None
+
+        coil_use = coil_entity_usage(self.data)
+
+        self.busy = True
+        self.cd_entities.clear()
+
+        for e in get_surface_entities(doc):
+
+            owner = cd_owner(e, cds)
+
+            text = entity_label(e)
+
+            if owner is not None and (
+                    current is None or owner.Name != current.Name):
+                text += "      ->  " + owner.Label
+
+            if e.Name in coil_use:
+                text += "      [circuit coil %s]" % coil_use[e.Name]
+
+            item = QtWidgets.QListWidgetItem(text)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked
+                if (owner is not None and current is not None
+                    and owner.Name == current.Name)
+                else QtCore.Qt.Unchecked
+            )
+            item.setData(QtCore.Qt.UserRole, e.Name)
+
+            self.cd_entities.addItem(item)
+
+        self.busy = False
+
+        if self.cd_entities.count() == 0:
+            self.cd_entities.addItem(
+                "No Surface entities yet: create them with "
+                "ElmerEntities.FCMacro."
+            )
+            self.cd_entities.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.cd_apply_filter()
+
+    # --------------------------------------------------------
+
+    def cd_apply_filter(self):
+
+        text = self.cd_filter.text().strip().lower()
+
+        for i in range(self.cd_entities.count()):
+            item = self.cd_entities.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    # --------------------------------------------------------
+
+    def on_cd_entity_toggled(self, item):
+
+        if self.busy or not self.cd_loaded:
+            return
+
+        doc = self.doc()
+
+        target = doc.getObject(self.cd_loaded)
+        ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+        if target is None or ent is None:
+            return
+
+        if item.checkState() == QtCore.Qt.Checked:
+            assign_cd(ent, target, get_cds(doc))
+        else:
+            unassign_cd(ent, target)
+
+    # --------------------------------------------------------
+
+    def cd_bulk(self, assign):
+
+        if not self.cd_loaded:
+            return
+
+        doc = self.doc()
+
+        target = doc.getObject(self.cd_loaded)
+
+        cds = get_cds(doc)
+
+        for i in range(self.cd_entities.count()):
+
+            item = self.cd_entities.item(i)
+
+            if item.isHidden():
+                continue
+
+            ent = doc.getObject(item.data(QtCore.Qt.UserRole))
+
+            if ent is None:
+                continue
+
+            if assign:
+                assign_cd(ent, target, cds)
+            else:
+                unassign_cd(ent, target)
+
+        self.refresh_cd_entities()
+
+    # --------------------------------------------------------
+
+    def cd_highlight(self, current, previous):
+
+        if current is None:
+            return
+
+        try:
+
+            ent = self.doc().getObject(current.data(QtCore.Qt.UserRole))
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+
+    def write_cd_files(self):
+        """Current densities + general body forces."""
+
+        try:
+
+            self.save_cd_loaded()
+            self.save_bf_loaded()
+            self.store_settings()
+
+            doc = self.doc()
+
+            folder, n_cd, n_bf = write_excitation_files(
+                doc, self.project_folder()
+            )
+
+            # warning: entity in a current density / body force AND a coil
+
+            coil_use = coil_entity_usage(self.data)
+
+            clash = []
+
+            for o in get_cds(doc) + get_bfs(doc):
+                for e in o.Entities:
+                    if e.Name in coil_use:
+                        clash.append(entity_label(e))
+
+            msg = (
+                "%d current density file(s), %d body force file(s) + "
+                "excitations.json written to:\n%s" % (n_cd, n_bf, folder)
+            )
+
+            if clash:
+                msg += (
+                    "\n\nWarning: these entities also belong to a circuit "
+                    "coil / the rotor cage: " + ", ".join(sorted(set(clash)))
+                )
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Excitation", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Excitation", str(e)
+            )
+
+    # ========================================================
+    # TAB 2: CIRCUITS
+    # ========================================================
+
+    def build_circuit_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        # left: circuits
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Circuits:"))
+
+        self.circ_list = QtWidgets.QListWidget()
+        self.circ_list.currentRowChanged.connect(self.on_circuit_changed)
+        left.addWidget(self.circ_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("Add", self.circuit_add),
+            ("Duplicate...", self.circuit_duplicate),
+            ("Delete", self.circuit_delete),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        # right
+
+        right = QtWidgets.QVBoxLayout()
+
+        top = QtWidgets.QHBoxLayout()
+
+        top.addWidget(QtWidgets.QLabel("Circuit name:"))
+
+        self.circ_name = QtWidgets.QLineEdit()
+        top.addWidget(self.circ_name, 1)
+
+        top.addWidget(QtWidgets.QLabel("Reference node:"))
+
+        self.circ_ref = QtWidgets.QSpinBox()
+        self.circ_ref.setRange(0, 9999)
+        self.circ_ref.setValue(1)
+        top.addWidget(self.circ_ref)
+
+        right.addLayout(top)
+
+        # symmetry sector of the coils
+        top2 = QtWidgets.QHBoxLayout()
+
+        self.sector_check = QtWidgets.QCheckBox(
+            "Symmetry sector for all coils:"
+        )
+        self.sector_check.setToolTip(
+            "Adds  <coil>.sector = N  to every coil. A coil can have its "
+            "own value in the 'Sector' column (0 = no sector for that coil)."
+        )
+        self.sector_check.setChecked(bool(self.data["sector"]["enabled"]))
+
+        self.sector_spin = QtWidgets.QSpinBox()
+        self.sector_spin.setRange(1, 9999)
+        self.sector_spin.setValue(int(self.data["sector"]["value"] or 4))
+
+        self.sector_check.stateChanged.connect(self.on_sector_changed)
+        self.sector_spin.valueChanged.connect(self.on_sector_changed)
+
+        top2.addWidget(self.sector_check)
+        top2.addWidget(self.sector_spin)
+        top2.addSpacing(20)
+
+        self.is3d_check = QtWidgets.QCheckBox("3D model")
+        self.is3d_check.setToolTip(
+            "3D coils (CoilSolver): adds  <coil>.is3D()  and, for an open "
+            "coil, its Start and End faces (boundary entities) replace the "
+            "numbers of isOpen(). A closed coil only needs its bodies "
+            "(and, optionally, the electrode area)."
+        )
+        self.is3d_check.setChecked(bool(self.data.get("is3d")))
+        self.is3d_check.stateChanged.connect(self.on_3d_changed)
+
+        top2.addWidget(self.is3d_check)
+        top2.addStretch(1)
+
+        right.addLayout(top2)
+
+        # components table
+
+        self.styling = False
+
+        self.comp_table = QtWidgets.QTableWidget(0, 16)
+        self.comp_table.setHorizontalHeaderLabels([
+            "Type", "Name", "Pin 1", "Pin 2",
+            "Value / Turns", "Resistance", "No.", "Closed", "Entities",
+            "Waveform", "Sector", "Open a", "Open b",
+            "Start face", "End face", "Area Ae"
+        ])
+        self.comp_table.horizontalHeader().setStretchLastSection(True)
+        self.comp_table.verticalHeader().setVisible(False)
+        self.comp_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows
+        )
+        self.comp_table.cellDoubleClicked.connect(self.on_cell_double)
+        self.comp_table.setToolTip(
+            "V: Value = volts   I: Value = amps   R: Value = ohms\n"
+            "L: Value = henry   C: Value = farad\n"
+            "Coil (stranded): Value = turns (negative = opposite "
+            "direction), Resistance = coil resistance, No. = Elmer "
+            "component number\n"
+            "V / I: double-click the Waveform cell for a sine wave or a "
+            "MATC expression\n"
+            "Coil: Sector = symmetry sector of this coil (empty = the "
+            "general one, 0 = none). Closed unticked: the coil is open, "
+            "'Open a / b' are the two bands of  isOpen(a,b)."
+        )
+        self.comp_table.itemChanged.connect(self.on_comp_item_changed)
+
+        self.apply_3d_columns()
+
+        right.addWidget(self.comp_table, 1)
+
+        # component buttons
+
+        crow = QtWidgets.QHBoxLayout()
+
+        self.type_combo = QtWidgets.QComboBox()
+        self.type_combo.addItems(COMP_TYPES)
+        self.type_combo.setCurrentText("Coil")
+
+        add_b = QtWidgets.QPushButton("Add component")
+        add_b.clicked.connect(self.component_add)
+
+        rem_b = QtWidgets.QPushButton("Remove")
+        rem_b.clicked.connect(self.component_remove)
+
+        up_b = QtWidgets.QPushButton("Up")
+        up_b.clicked.connect(lambda: self.component_move(-1))
+
+        down_b = QtWidgets.QPushButton("Down")
+        down_b.clicked.connect(lambda: self.component_move(1))
+
+        series_b = QtWidgets.QPushButton("Series loop (auto pins)")
+        series_b.clicked.connect(self.series_loop)
+
+        ent_b = QtWidgets.QPushButton("Assign entities to coil...")
+        ent_b.clicked.connect(self.assign_entities)
+
+        for w in (self.type_combo, add_b, rem_b, up_b, down_b):
+            crow.addWidget(w)
+
+        right.addLayout(crow)
+
+        crow2 = QtWidgets.QHBoxLayout()
+
+        wave_b = QtWidgets.QPushButton("Source waveform...")
+        wave_b.clicked.connect(self.edit_waveform)
+
+        renum_b = QtWidgets.QPushButton("Renumber coils")
+        renum_b.setToolTip(
+            "Coil numbers 1.. (after the rotor cage bars, if the cage "
+            "is active), in circuit order"
+        )
+        renum_b.clicked.connect(self.renumber_coils)
+
+        for w in (series_b, ent_b, wave_b, renum_b):
+            crow2.addWidget(w)
+
+        right.addLayout(crow2)
+
+        # builder + mesh.names
+
+        grid = QtWidgets.QGridLayout()
+
+        grid.addWidget(
+            QtWidgets.QLabel("Folder of elmer_circuitbuilder.py (optional):"),
+            0, 0
+        )
+
+        grp = get_group(self.doc())
+
+        # the path is a user setting (saved for ever), not a document one
+        self.builder_dir = QtWidgets.QLineEdit(
+            PREFS.GetString("BuilderDir", "") or grp.BuilderDir
+        )
+        self.builder_dir.setPlaceholderText(
+            "empty: the installed module is used"
+        )
+        self.builder_dir.setToolTip(
+            "Leave it empty when elmer_circuitbuilder is installed: the "
+            "script is run with FreeCAD's Python and, if it does not know "
+            "the module, with the system Python."
+        )
+        self.builder_dir.editingFinished.connect(self.store_settings)
+
+        bb = QtWidgets.QPushButton("Browse")
+        bb.clicked.connect(self.browse_builder)
+
+        grid.addWidget(self.builder_dir, 0, 1)
+        grid.addWidget(bb, 0, 2)
+
+        grid.addWidget(QtWidgets.QLabel("mesh.names file:"), 1, 0)
+
+        self.mesh_names = QtWidgets.QLineEdit(grp.MeshNames)
+        self.mesh_names.setPlaceholderText(
+            "default: <project>/ElmerMesh/im/mesh.names"
+        )
+        self.mesh_names.editingFinished.connect(self.store_settings)
+
+        mb = QtWidgets.QPushButton("Browse")
+        mb.clicked.connect(self.browse_mesh_names)
+
+        grid.addWidget(self.mesh_names, 1, 1)
+        grid.addWidget(mb, 1, 2)
+
+        grid.setColumnStretch(1, 1)
+
+        right.addLayout(grid)
+
+        # script preview + write
+
+        wrow = QtWidgets.QHBoxLayout()
+
+        prev_b = QtWidgets.QPushButton("Preview script")
+        prev_b.clicked.connect(self.preview_script)
+
+        write_b = QtWidgets.QPushButton("Write circuit definitions")
+        write_b.setMinimumHeight(34)
+        write_b.clicked.connect(self.write_circuits)
+
+        wrow.addWidget(prev_b)
+        wrow.addWidget(write_b, 1)
+
+        right.addLayout(wrow)
+
+        main.addLayout(left, 1)
+        main.addLayout(right, 4)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def browse_builder(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Folder containing elmer_circuitbuilder.py",
+            self.builder_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.builder_dir.setText(d)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def browse_mesh_names(self):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "mesh.names", self.mesh_names.text()
+            or self.project_dir.text(), "mesh.names (*.names);;All (*)"
+        )
+
+        if path:
+            self.mesh_names.setText(path)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def mesh_names_path(self):
+
+        text = self.mesh_names.text().strip()
+
+        if text:
+            return os.path.expanduser(text)
+
+        return os.path.join(
+            self.project_folder(), "ElmerMesh", "im", "mesh.names"
+        )
+
+    # --------------------------------------------------------
+    # circuits list
+    # --------------------------------------------------------
+
+    def refresh_circuit_list(self, select=0):
+
+        self.circ_list.blockSignals(True)
+        self.circ_list.clear()
+
+        for circ in self.data["circuits"]:
+            self.circ_list.addItem(circ["name"])
+
+        self.circ_list.blockSignals(False)
+
+        self.circ_index = -1
+
+        if self.data["circuits"]:
+            select = max(0, min(select, len(self.data["circuits"]) - 1))
+            self.circ_list.setCurrentRow(select)
+            self.on_circuit_changed(select)
+        else:
+            self.comp_table.setRowCount(0)
+            self.circ_name.setText("")
+
+    # --------------------------------------------------------
+
+    def on_circuit_changed(self, index):
+
+        self.collect_circuit()
+
+        self.circ_index = index
+
+        if index < 0 or index >= len(self.data["circuits"]):
+            return
+
+        circ = self.data["circuits"][index]
+
+        self.circ_loading = True
+
+        self.circ_name.setText(circ["name"])
+        self.circ_ref.setValue(circ["ref_node"])
+
+        self.comp_table.setRowCount(0)
+
+        for comp in circ["components"]:
+            self.add_row(comp)
+
+        self.circ_loading = False
+
+    # --------------------------------------------------------
+
+    def collect_circuit(self):
+        """Table -> data of the circuit that is shown."""
+
+        if self.circ_loading:
+            return
+
+        self.collect_sector()
+        self.collect_cage()
+
+        i = self.circ_index
+
+        if i < 0 or i >= len(self.data["circuits"]):
+            return
+
+        circ = self.data["circuits"][i]
+
+        circ["name"] = self.circ_name.text().strip() or circ["name"]
+        circ["ref_node"] = self.circ_ref.value()
+        circ["components"] = [
+            self.read_row(r) for r in range(self.comp_table.rowCount())
+        ]
+
+        item = self.circ_list.item(i)
+
+        if item is not None:
+            item.setText(circ["name"])
+
+        save_circuit_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def apply_3d_columns(self):
+        """2D: bands a / b.  3D: Start / End faces and the electrode area."""
+
+        is3d = self.is3d_check.isChecked()
+
+        t = self.comp_table
+
+        for col in (11, 12):
+            t.setColumnHidden(col, is3d)
+
+        for col in (13, 14, 15):
+            t.setColumnHidden(col, not is3d)
+
+    # --------------------------------------------------------
+
+    def on_3d_changed(self, *args):
+
+        self.collect_sector()
+
+        self.apply_3d_columns()
+
+        for r in range(self.comp_table.rowCount()):
+            self.style_row(r)
+
+        save_circuit_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def collect_sector(self):
+
+        if not hasattr(self, "sector_check"):
+            return
+
+        if hasattr(self, "is3d_check"):
+            self.data["is3d"] = self.is3d_check.isChecked()
+
+        self.data["sector"] = {
+            "enabled": self.sector_check.isChecked(),
+            "value": self.sector_spin.value(),
+        }
+
+    # --------------------------------------------------------
+
+    def on_sector_changed(self, *args):
+
+        self.collect_sector()
+
+        save_circuit_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def circuit_add(self):
+
+        self.collect_circuit()
+
+        n = len(self.data["circuits"]) + 1
+
+        self.data["circuits"].append(new_circuit("Circuit%d" % n))
+
+        save_circuit_data(self.doc(), self.data)
+
+        self.refresh_circuit_list(select=n - 1)
+
+    # --------------------------------------------------------
+
+    def circuit_delete(self):
+
+        i = self.circ_index
+
+        if i < 0 or i >= len(self.data["circuits"]):
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete circuit",
+            "Delete circuit '%s'?" % self.data["circuits"][i]["name"]
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.circ_loading = True
+        del self.data["circuits"][i]
+        self.circ_loading = False
+
+        save_circuit_data(self.doc(), self.data)
+
+        self.refresh_circuit_list(select=max(0, i - 1))
+
+    # --------------------------------------------------------
+
+    def circuit_duplicate(self):
+
+        self.collect_circuit()
+
+        i = self.circ_index
+
+        if i < 0 or i >= len(self.data["circuits"]):
+            return
+
+        src = self.data["circuits"][i]
+
+        old, ok = QtWidgets.QInputDialog.getText(
+            self, "Duplicate circuit",
+            "Ending of the component names to replace (e.g. A):"
+        )
+
+        if not ok:
+            return
+
+        new, ok = QtWidgets.QInputDialog.getText(
+            self, "Duplicate circuit",
+            "New ending (e.g. B):"
+        )
+
+        if not ok:
+            return
+
+        copy = json.loads(json.dumps(src))
+
+        copy["name"] = (
+            src["name"][:-len(old)] + new
+            if old and src["name"].endswith(old) else src["name"] + new
+        )
+
+        numbers = all_coil_numbers(self.data)
+        next_no = (max(numbers) + 1) if numbers else 1
+
+        for c in copy["components"]:
+
+            if old and c["name"].endswith(old):
+                c["name"] = c["name"][:-len(old)] + new
+            else:
+                c["name"] = c["name"] + new
+
+            if c["type"] == "Coil":
+                c["number"] = next_no
+                next_no += 1
+                c["entities"] = []     # new coils need their own entities
+
+        self.data["circuits"].append(copy)
+
+        save_circuit_data(self.doc(), self.data)
+
+        self.refresh_circuit_list(select=len(self.data["circuits"]) - 1)
+
+        self.status.setText(
+            "Circuit duplicated. Assign the entities to the new coils."
+        )
+
+    # --------------------------------------------------------
+    # components table
+    # --------------------------------------------------------
+
+    def add_row(self, comp):
+
+        t = self.comp_table
+
+        r = t.rowCount()
+
+        t.insertRow(r)
+
+        combo = QtWidgets.QComboBox()
+        combo.addItems(COMP_TYPES)
+        combo.setCurrentText(comp["type"])
+        combo.currentTextChanged.connect(
+            lambda _t, w=combo: self.on_type_changed(w)
+        )
+
+        t.setCellWidget(r, 0, combo)
+
+        value = comp["turns"] if comp["type"] == "Coil" else comp["value"]
+
+        cells = [
+            (1, comp["name"]),
+            (2, str(comp["p1"])),
+            (3, str(comp["p2"])),
+            (4, fmt(value)),
+            (5, fmt(comp["resistance"])),
+            (6, str(comp["number"])),
+        ]
+
+        for col, text in cells:
+            t.setItem(r, col, QtWidgets.QTableWidgetItem(text))
+
+        closed = QtWidgets.QTableWidgetItem("")
+        closed.setFlags(
+            QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+        )
+        closed.setCheckState(
+            QtCore.Qt.Checked if comp["closed"] else QtCore.Qt.Unchecked
+        )
+        t.setItem(r, 7, closed)
+
+        ents = QtWidgets.QTableWidgetItem("")
+        ents.setFlags(QtCore.Qt.ItemIsEnabled)
+        ents.setData(QtCore.Qt.UserRole, list(comp["entities"]))
+        t.setItem(r, 8, ents)
+
+        wave = QtWidgets.QTableWidgetItem("")
+        wave.setFlags(QtCore.Qt.ItemIsEnabled)
+        wave.setData(QtCore.Qt.UserRole, dict(comp.get("wave", new_wave())))
+        t.setItem(r, 9, wave)
+
+        opened = list(comp.get("open", [1, 2])) + [1, 2]
+
+        t.setItem(r, 10, QtWidgets.QTableWidgetItem(
+            str(comp.get("sector", ""))))
+        t.setItem(r, 11, QtWidgets.QTableWidgetItem(str(opened[0])))
+        t.setItem(r, 12, QtWidgets.QTableWidgetItem(str(opened[1])))
+
+        for col, key in ((13, "start"), (14, "end")):
+
+            face = QtWidgets.QTableWidgetItem("")
+            face.setFlags(QtCore.Qt.ItemIsEnabled)
+            face.setData(QtCore.Qt.UserRole, comp.get(key, ""))
+            t.setItem(r, col, face)
+
+        t.setItem(r, 15, QtWidgets.QTableWidgetItem(
+            str(comp.get("area", ""))))
+
+        self.style_row(r)
+        self.update_entities_cell(r)
+        self.update_wave_cell(r)
+
+    # --------------------------------------------------------
+
+    def row_of(self, widget):
+
+        for r in range(self.comp_table.rowCount()):
+            if self.comp_table.cellWidget(r, 0) is widget:
+                return r
+
+        return -1
+
+    # --------------------------------------------------------
+
+    def on_type_changed(self, combo):
+
+        r = self.row_of(combo)
+
+        if r >= 0:
+            self.style_row(r)
+
+    # --------------------------------------------------------
+
+    def style_row(self, r):
+        """Enable only the cells that make sense for the type."""
+
+        t = self.comp_table
+
+        ctype = t.cellWidget(r, 0).currentText()
+
+        is_coil = (ctype == "Coil")
+
+        def enable(col, on, editable=True):
+
+            item = t.item(r, col)
+
+            flags = QtCore.Qt.ItemIsSelectable
+
+            if on:
+                flags |= QtCore.Qt.ItemIsEnabled
+                if editable:
+                    flags |= QtCore.Qt.ItemIsEditable
+
+            if col == 7 and on:
+                flags = QtCore.Qt.ItemIsUserCheckable | \
+                    QtCore.Qt.ItemIsEnabled
+
+            item.setFlags(flags)
+
+        self.styling = True
+
+        try:
+
+            enable(5, is_coil)
+            enable(6, is_coil)
+            enable(7, is_coil)
+
+            closed = t.item(r, 7).checkState() == QtCore.Qt.Checked
+
+            is3d = self.is3d_check.isChecked()
+
+            enable(10, is_coil)
+            enable(11, is_coil and not closed and not is3d)
+            enable(12, is_coil and not closed and not is3d)
+            enable(13, is_coil and not closed and is3d, False)
+            enable(14, is_coil and not closed and is3d, False)
+            enable(15, is_coil and closed and is3d)
+
+        finally:
+
+            self.styling = False
+
+        self.update_entities_cell(r)
+        self.update_wave_cell(r)
+        self.update_face_cells(r)
+
+    # --------------------------------------------------------
+
+    def update_face_cells(self, r):
+        """Text of the Start / End face cells (the entity label)."""
+
+        t = self.comp_table
+
+        doc = self.doc()
+
+        for col in (13, 14):
+
+            item = t.item(r, col)
+
+            if item is None:
+                continue
+
+            name = item.data(QtCore.Qt.UserRole) or ""
+
+            o = doc.getObject(name) if name else None
+
+            was = self.styling
+            self.styling = True
+
+            item.setText(entity_label(o) if o is not None
+                         else "(double-click)")
+
+            self.styling = was
+
+    # --------------------------------------------------------
+
+    def pick_face(self, row, col):
+        """Double-click on a Start / End cell: choose a face entity."""
+
+        t = self.comp_table
+
+        if not (t.item(row, col).flags() & QtCore.Qt.ItemIsEnabled):
+            return
+
+        doc = self.doc()
+
+        self.collect_circuit()
+
+        mine = clean_name(t.item(row, 1).text())
+
+        taken = {}
+
+        for circ in self.data["circuits"]:
+            for c in circ["components"]:
+                if c["type"] != "Coil":
+                    continue
+                for key in ("start", "end"):
+                    if c[key] and not (c["name"] == mine and
+                                       key == ("start" if col == 13
+                                               else "end")):
+                        taken[c[key]] = c["name"]
+
+        faces = [o for o in get_face_entities(doc) if o.Name not in taken]
+
+        if not faces:
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Excitation",
+                "No free face entity: create the boundary entities of the "
+                "terminals with ElmerEntities (faces of the coil).")
+            return
+
+        labels = ["(none)"] + [entity_label(o) for o in faces]
+
+        current = t.item(row, col).data(QtCore.Qt.UserRole) or ""
+
+        cur_label = 0
+
+        for i, o in enumerate(faces, start=1):
+            if o.Name == current:
+                cur_label = i
+
+        text, ok = QtWidgets.QInputDialog.getItem(
+            self, "Elmer Excitation",
+            "%s face of coil %s:" % ("Start" if col == 13 else "End", mine),
+            labels, cur_label, False)
+
+        if not ok:
+            return
+
+        name = "" if text == "(none)" else faces[labels.index(text) - 1].Name
+
+        t.item(row, col).setData(QtCore.Qt.UserRole, name)
+
+        self.update_face_cells(row)
+
+        self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def on_comp_item_changed(self, item):
+        """Closed ticked / unticked: the open bands follow."""
+
+        if self.styling or self.circ_loading:
+            return
+
+        if item.column() == 7:
+            self.style_row(item.row())
+
+    # --------------------------------------------------------
+
+    def update_wave_cell(self, r):
+
+        t = self.comp_table
+
+        item = t.item(r, 9)
+
+        if item is None:
+            return
+
+        if t.cellWidget(r, 0).currentText() not in ("V", "I"):
+            item.setText("-")
+            return
+
+        w = item.data(QtCore.Qt.UserRole) or new_wave()
+
+        if w["mode"] == "sine":
+            item.setText("sine: %s, f=%s, ph=%s" % (
+                w["amp"], w["freq"], w["phase"]))
+        elif w["mode"] == "matc":
+            item.setText("MATC: " + w["expr"])
+        elif w["mode"] == "dc" and w.get("im", "").strip():
+            item.setText("phasor: Re=%s, Im=%s" % (
+                w.get("re", "").strip() or "Value", w["im"]))
+        else:
+            item.setText("DC (double-click to change)")
+
+    # --------------------------------------------------------
+
+    def update_entities_cell(self, r):
+
+        t = self.comp_table
+
+        item = t.item(r, 8)
+
+        if t.cellWidget(r, 0).currentText() != "Coil":
+            item.setText("-")
+            return
+
+        names = item.data(QtCore.Qt.UserRole) or []
+
+        doc = self.doc()
+
+        labels = []
+
+        for n in names:
+            o = doc.getObject(n)
+            if o is not None:
+                labels.append(entity_label(o))
+
+        if not labels:
+            item.setText("(double-click to assign)")
+        elif len(labels) <= 4:
+            item.setText(", ".join(labels))
+        else:
+            item.setText("%d entities: %s ..." % (
+                len(labels), ", ".join(labels[:3])
+            ))
+
+    # --------------------------------------------------------
+
+    def read_row(self, r):
+
+        t = self.comp_table
+
+        ctype = t.cellWidget(r, 0).currentText()
+
+        text = lambda col: t.item(r, col).text()
+
+        c = new_component(
+            ctype, clean_name(text(1)),
+            to_int(text(2), 1), to_int(text(3), 2),
+            to_int(text(6), 0)
+        )
+
+        value = to_float(text(4))
+
+        if ctype == "Coil":
+            c["turns"] = value
+            c["resistance"] = to_float(text(5))
+            c["closed"] = (
+                t.item(r, 7).checkState() == QtCore.Qt.Checked
+            )
+            c["entities"] = list(
+                t.item(r, 8).data(QtCore.Qt.UserRole) or []
+            )
+            c["sector"] = text(10).strip()
+            c["open"] = [to_int(text(11), 1), to_int(text(12), 2)]
+            c["start"] = t.item(r, 13).data(QtCore.Qt.UserRole) or ""
+            c["end"] = t.item(r, 14).data(QtCore.Qt.UserRole) or ""
+            c["area"] = text(15).strip()
+        else:
+            c["value"] = value
+
+            if ctype in ("V", "I"):
+                w = new_wave()
+                w.update(t.item(r, 9).data(QtCore.Qt.UserRole) or {})
+                c["wave"] = w
+
+        return c
+
+    # --------------------------------------------------------
+
+    def next_number(self):
+
+        numbers = all_coil_numbers(self.data)
+
+        for r in range(self.comp_table.rowCount()):
+            if self.comp_table.cellWidget(r, 0).currentText() == "Coil":
+                numbers.append(
+                    to_int(self.comp_table.item(r, 6).text(), 0)
+                )
+
+        # the cage bars are components 1..N: coils continue after them
+        return max(numbers + [cage_count(self.data)]) + 1
+
+    # --------------------------------------------------------
+
+    def renumber_coils(self):
+        """Coil numbers 1.. (after the cage bars), in circuit order."""
+
+        self.collect_circuit()
+
+        n = cage_count(self.data)
+
+        for circ in self.data["circuits"]:
+            for c in circ["components"]:
+                if c["type"] == "Coil":
+                    n += 1
+                    c["number"] = n
+
+        save_circuit_data(self.doc(), self.data)
+
+        self.refresh_circuit_list(select=max(0, self.circ_index))
+
+        self.status.setText(
+            "Coils renumbered: %d..%d (the cage bars use 1..%d)."
+            % (cage_count(self.data) + 1, n, cage_count(self.data))
+        )
+
+    # --------------------------------------------------------
+
+    def component_add(self):
+
+        if self.circ_index < 0:
+            self.circuit_add()
+
+        t = self.comp_table
+
+        ctype = self.type_combo.currentText()
+
+        count = sum(
+            1 for r in range(t.rowCount())
+            if t.cellWidget(r, 0).currentText() == ctype
+        ) + 1
+
+        prefix = {"V": "V", "I": "I", "R": "R", "L": "L", "C": "C",
+                  "Coil": "Coil"}[ctype]
+
+        name = "%s%d" % (prefix, count)
+
+        existing = set(
+            clean_name(t.item(r, 1).text())
+            for r in range(t.rowCount())
+        )
+
+        while name in existing:
+            count += 1
+            name = "%s%d" % (prefix, count)
+
+        if t.rowCount():
+            p1 = to_int(t.item(t.rowCount() - 1, 3).text(), 1)
+        else:
+            p1 = self.circ_ref.value()
+
+        comp = new_component(
+            ctype, name, p1, p1 + 1,
+            self.next_number() if ctype == "Coil" else 0
+        )
+
+        self.circ_loading = True
+        self.add_row(comp)
+        self.circ_loading = False
+
+        self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def component_remove(self):
+
+        r = self.comp_table.currentRow()
+
+        if r >= 0:
+            self.comp_table.removeRow(r)
+            self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def component_move(self, step):
+
+        r = self.comp_table.currentRow()
+
+        if r < 0:
+            return
+
+        comps = [self.read_row(i) for i in range(self.comp_table.rowCount())]
+
+        j = r + step
+
+        if j < 0 or j >= len(comps):
+            return
+
+        comps[r], comps[j] = comps[j], comps[r]
+
+        self.circ_loading = True
+
+        self.comp_table.setRowCount(0)
+
+        for c in comps:
+            self.add_row(c)
+
+        self.circ_loading = False
+
+        self.comp_table.setCurrentCell(j, 1)
+
+        self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def series_loop(self):
+        """Pins: 1->2, 2->3, ..., last -> reference node."""
+
+        t = self.comp_table
+
+        n = t.rowCount()
+
+        if n == 0:
+            return
+
+        ref = self.circ_ref.value()
+
+        for r in range(n):
+
+            p1 = ref + r
+            p2 = ref + r + 1 if r < n - 1 else ref
+
+            t.item(r, 2).setText(str(p1))
+            t.item(r, 3).setText(str(p2))
+
+        self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def on_cell_double(self, row, col):
+
+        if col == 8:
+            self.assign_entities(row)
+        elif col == 9:
+            self.edit_waveform(row)
+        elif col in (13, 14):
+            self.pick_face(row, col)
+
+    # --------------------------------------------------------
+
+    def edit_waveform(self, row=None):
+
+        t = self.comp_table
+
+        if not isinstance(row, int) or row < 0:
+            row = t.currentRow()
+
+        if row < 0 or t.cellWidget(row, 0).currentText() not in ("V", "I"):
+            self.status.setText("Select a V or I source row first.")
+            return
+
+        item = t.item(row, 9)
+
+        w = new_wave()
+        w.update(item.data(QtCore.Qt.UserRole) or {})
+
+        dlg = WaveformDialog(
+            self, t.item(row, 1).text(), w, t.item(row, 4).text()
+        )
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        item.setData(QtCore.Qt.UserRole, dlg.result_wave())
+
+        self.update_wave_cell(row)
+
+        self.collect_circuit()
+
+    # --------------------------------------------------------
+
+    def assign_entities(self, row=None):
+
+        t = self.comp_table
+
+        if not isinstance(row, int) or row < 0:
+            row = t.currentRow()
+
+        if row < 0:
+            self.status.setText("Select a coil row first.")
+            return
+
+        if t.cellWidget(row, 0).currentText() != "Coil":
+            self.status.setText("Entities can only be assigned to coils.")
+            return
+
+        self.collect_circuit()
+
+        doc = self.doc()
+
+        item = t.item(row, 8)
+
+        selected = set(item.data(QtCore.Qt.UserRole) or [])
+
+        me = t.item(row, 1).text()
+
+        usage = {}
+
+        for circ in self.data["circuits"]:
+            for c in circ["components"]:
+                if c["type"] == "Coil" and c["name"] != clean_name(me):
+                    for e in c["entities"]:
+                        usage[e] = c["name"]
+
+        for o in get_cds(doc):
+            for e in o.Entities:
+                usage.setdefault(e.Name, "current density " + o.Label)
+
+        dlg = EntityPicker(
+            self, "Entities of coil %s" % me,
+            get_surface_entities(doc), selected, usage
+        )
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        item.setData(QtCore.Qt.UserRole, dlg.selected_names())
+
+        self.update_entities_cell(row)
+
+        self.collect_circuit()
+
+        self.refresh_cd_entities()
+
+    # --------------------------------------------------------
+    # script / write
+    # --------------------------------------------------------
+
+    def preview_script(self):
+
+        try:
+
+            self.collect_circuit()
+
+            doc = self.doc()
+
+            try:
+                bodies, _ = parse_mesh_names(self.mesh_names_path())
+            except Exception:
+                bodies = None
+
+            def resolver(name):
+
+                o = doc.getObject(name)
+
+                label = entity_label(o) if o is not None else name
+
+                if bodies is not None and label in bodies:
+                    return bodies[label]
+
+                return '"%s"' % label
+
+            try:
+                _, faces = parse_mesh_names(self.mesh_names_path())
+            except Exception:
+                faces = None
+
+            def terminal_resolver(name):
+
+                o = doc.getObject(name) if name else None
+
+                label = entity_label(o) if o is not None else (name or "?")
+
+                if faces is not None and label in faces:
+                    return faces[label]
+
+                return '"%s"' % label
+
+            script = build_script(
+                self.data, resolver, self.builder_dir.text().strip(),
+                os.path.join(self.project_folder(), "circuits",
+                             "circuit.definitions"), terminal_resolver
+            )
+
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("circuit.py (preview)")
+            dlg.setMinimumSize(760, 560)
+
+            lay = QtWidgets.QVBoxLayout(dlg)
+
+            edit = QtWidgets.QPlainTextEdit(script)
+            edit.setReadOnly(True)
+            edit.setFont(QtGui.QFontDatabase.systemFont(
+                QtGui.QFontDatabase.FixedFont
+            ))
+
+            note = QtWidgets.QLabel(
+                "Entities shown as \"name\" could not be found in "
+                "mesh.names (generate the mesh first)."
+            )
+
+            lay.addWidget(edit)
+            lay.addWidget(note)
+
+            dlg.exec()
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Excitation", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def body_ids(self):
+        """{entity name: body id} from mesh.names."""
+
+        names_path = self.mesh_names_path()
+
+        if not os.path.isfile(names_path):
+            raise RuntimeError(
+                "mesh.names not found:\n%s\n\nGenerate the mesh first "
+                "(or set the path in 'mesh.names file')." % names_path
+            )
+
+        bodies, _ = parse_mesh_names(names_path)
+
+        return bodies
+
+    # --------------------------------------------------------
+
+    def face_ids(self):
+        """{boundary entity name: boundary id} from mesh.names."""
+
+        names_path = self.mesh_names_path()
+
+        if not os.path.isfile(names_path):
+            raise RuntimeError("mesh.names not found:\n%s" % names_path)
+
+        return parse_mesh_names(names_path)[1]
+
+    # --------------------------------------------------------
+
+    def write_circuits(self):
+        """Builder circuits (+ source waveforms) and the rotor cage."""
+
+        try:
+
+            self.collect_circuit()
+            self.store_settings()
+
+            doc = self.doc()
+
+            cage = self.data["cage"]
+
+            if cage["enabled"] and len(cage["entities"]) < 2:
+                raise RuntimeError(
+                    "The rotor cage is active but has fewer than 2 bars."
+                )
+
+            errors = validate_circuits(self.data)
+
+            if errors:
+                raise RuntimeError("\n".join(errors))
+
+            has_circuits = bool(self.data["circuits"])
+            has_cage = cage_count(self.data) > 0
+
+            if not has_circuits and not has_cage:
+                raise RuntimeError(
+                    "There is no circuit and no rotor cage to write."
+                )
+
+            bodies = self.body_ids()
+
+            folder = os.path.join(self.project_folder(), "circuits")
+
+            os.makedirs(folder, exist_ok=True)
+
+            parts = []
+
+            if has_circuits:
+                parts.append(self.write_builder_circuits(bodies, folder))
+
+            if has_cage:
+                parts.append(self.write_cage_definitions(bodies, folder))
+
+            msg = "\n\n".join(parts)
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Excitation", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Excitation", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def write_builder_circuits(self, bodies, folder):
+        """circuit.py + circuit.definitions (+ waveforms). Returns text."""
+
+        doc = self.doc()
+
+        missing = []
+
+        def resolver(name):
+
+            o = doc.getObject(name)
+
+            if o is None:
+                missing.append(name)
+                return 0
+
+            label = entity_label(o)
+
+            if label not in bodies:
+                missing.append(label)
+                return 0
+
+            return bodies[label]
+
+        out_path = os.path.join(folder, "circuit.definitions")
+
+        is3d = bool(self.data.get("is3d"))
+
+        faces = self.face_ids() if is3d and any(
+            c["type"] == "Coil" and not c["closed"]
+            for circ in self.data["circuits"] for c in circ["components"]
+        ) else {}
+
+        missing_faces = []
+
+        def terminal_resolver(name):
+
+            o = doc.getObject(name) if name else None
+
+            if o is None:
+                missing_faces.append(name or "(none)")
+                return 0
+
+            label = entity_label(o)
+
+            if label not in faces:
+                missing_faces.append(label)
+                return 0
+
+            return faces[label]
+
+        script = build_script(
+            self.data, resolver, self.builder_dir.text().strip(), out_path,
+            terminal_resolver
+        )
+
+        if missing:
+            raise RuntimeError(
+                "These entities are not bodies of the mesh "
+                "(not in mesh.names):\n" + ", ".join(sorted(set(missing)))
+                + "\n\nRegenerate the mesh, or fix the coils."
+            )
+
+        if missing_faces:
+            raise RuntimeError(
+                "These terminal faces are not boundaries of the mesh "
+                "(not in mesh.names):\n"
+                + ", ".join(sorted(set(missing_faces)))
+                + "\n\nRegenerate the mesh, or fix the Start / End faces."
+            )
+
+        script_path = os.path.join(folder, "circuit.py")
+
+        with open(script_path, "w") as f:
+            f.write(script)
+
+        # info for the writer
+
+        info = []
+
+        for circ in self.data["circuits"]:
+
+            comps = []
+
+            for c in circ["components"]:
+
+                d = dict(c)
+
+                if c["type"] == "Coil":
+                    d["entities"] = [
+                        entity_label(doc.getObject(e))
+                        for e in c["entities"]
+                    ]
+                    d["master_bodies"] = [
+                        bodies[entity_label(doc.getObject(e))]
+                        for e in c["entities"]
+                    ]
+
+                    if is3d and not c["closed"]:
+
+                        for key in ("start", "end"):
+                            lab = entity_label(doc.getObject(c[key]))
+                            d[key + "_label"] = lab
+                            d[key + "_id"] = faces[lab]
+
+                comps.append(d)
+
+            info.append({
+                "name": circ["name"],
+                "ref_node": circ["ref_node"],
+                "components": comps,
+            })
+
+        n_circuits = len(self.data["circuits"])
+
+        has_cage = cage_count(self.data) > 0
+
+        with open(os.path.join(folder, "circuits.json"), "w") as f:
+            json.dump({
+                "is3d": is3d,
+                "circuits": info,
+                "builder_circuits": n_circuits,
+                "cage_circuit_number": n_circuits + 1 if has_cage else None,
+                "circuits_total": n_circuits + (1 if has_cage else 0),
+            }, f, indent=2)
+
+        # run the builder
+
+        if os.path.isfile(out_path):
+            os.remove(out_path)
+
+        self.run_script(script, script_path)
+
+        if not os.path.isfile(out_path):
+            raise RuntimeError(
+                "The script ran but %s was not created." % out_path
+            )
+
+        msg = (
+            "Circuits written to:\n%s\n"
+            "circuit.py, circuit.definitions, circuits.json" % folder
+        )
+
+        # post-processing of circuit.definitions: source waveforms, the real
+        # resistance of the coils (the builder writes 0) and the number of
+        # circuits (the rotor cage is one more circuit)
+
+        with open(out_path, "r") as f:
+            original = f.read()
+
+        text = original
+
+        notes = []
+
+        # 1) source waveforms
+
+        sources = source_waves(self.data)
+
+        sources_path = os.path.join(folder, "sources.sif")
+
+        if sources:
+
+            with open(sources_path, "w") as f:
+                f.write(sources_text(sources))
+
+            text, patched, not_found = patch_sources(text, sources)
+
+            if patched:
+                notes.append(
+                    "Source waveforms put into circuit.definitions: "
+                    + ", ".join(patched)
+                )
+
+            if not_found:
+                notes.append(
+                    "Warning: the Body Force line of these sources was "
+                    "not found in circuit.definitions: "
+                    + ", ".join(not_found)
+                    + ".  Their waveform lines are in sources.sif: put "
+                    "them in the Body Force instead."
+                )
+
+        elif os.path.isfile(sources_path):
+
+            os.remove(sources_path)
+
+        # 2) resistance of the coils
+
+        coils = [
+            (c["number"], c["name"], c["resistance"])
+            for circ in self.data["circuits"]
+            for c in circ["components"] if c["type"] == "Coil"
+        ]
+
+        text, patched, not_found = patch_coil_resistance(text, coils)
+
+        if patched:
+            notes.append(
+                "Coil resistance put into circuit.definitions: "
+                + ", ".join(patched)
+            )
+
+        if not_found:
+            notes.append(
+                "Warning: the Component section of these coils was not "
+                "found in circuit.definitions: " + ", ".join(not_found)
+            )
+
+        # 2b) 3D coils: W vector, voltage factor, electrode area
+
+        if is3d:
+
+            general = self.data.get("sector")
+
+            coils3d = [
+                {"number": c["number"], "name": c["name"],
+                 "closed": c["closed"],
+                 "ns": coil_sector(c, general), "area": c.get("area", "")}
+                for circ in self.data["circuits"]
+                for c in circ["components"] if c["type"] == "Coil"
+            ]
+
+            text, patched, not_found, more = patch_3d_coils(text, coils3d)
+
+            if patched:
+                notes.append(
+                    "3D coil lines (W vector, voltage factor 1/Ns) put "
+                    "into circuit.definitions: " + ", ".join(patched)
+                )
+
+            if not_found:
+                notes.append(
+                    "Warning: the Component section of these 3D coils was "
+                    "not found in circuit.definitions: "
+                    + ", ".join(not_found)
+                )
+
+            notes.extend(more)
+
+        # 3) number of circuits
+
+        total = n_circuits + (1 if has_cage else 0)
+
+        text, old = patch_circuit_count(text, total)
+
+        if old is None:
+            notes.append(
+                "Warning: the number of circuits was not found in "
+                "circuit.definitions (expected a line like "
+                "'$ Circuits = %d')." % total
+            )
+        elif old != total:
+            notes.append(
+                "Number of circuits in circuit.definitions: %d -> %d%s"
+                % (old, total, " (the rotor cage is one more circuit)"
+                   if has_cage else "")
+            )
+
+        if text != original:
+
+            with open(out_path + ".builder", "w") as f:
+                f.write(original)
+
+            with open(out_path, "w") as f:
+                f.write(text)
+
+            notes.append(
+                "(unchanged builder output: circuit.definitions.builder)"
+            )
+
+        if notes:
+            msg += "\n" + "\n".join(notes)
+
+        return msg
+
+    # --------------------------------------------------------
+
+    def write_cage_definitions(self, bodies, folder):
+        """cage.definitions + cage.json. Returns text."""
+
+        doc = self.doc()
+
+        cage = self.data["cage"]
+
+        ids = []
+        labels = []
+        missing = []
+
+        for name in cage["entities"]:
+
+            o = doc.getObject(name)
+
+            label = entity_label(o) if o is not None else name
+
+            labels.append(label)
+
+            if o is None or label not in bodies:
+                missing.append(label)
+                ids.append(0)
+            else:
+                ids.append(bodies[label])
+
+        if missing:
+            raise RuntimeError(
+                "These cage bars are not bodies of the mesh "
+                "(not in mesh.names):\n" + ", ".join(missing)
+                + "\n\nRegenerate the mesh, or fix the bars."
+            )
+
+        if len(set(ids)) != len(ids):
+            raise RuntimeError("A body appears twice in the rotor cage.")
+
+        cn = len(self.data["circuits"]) + 1
+
+        path = os.path.join(folder, "cage.definitions")
+
+        with open(path, "w") as f:
+            f.write(cage_file_text(ids, cage, cn))
+
+        bars = [
+            {"component": k + 1, "name": "RB%d" % (k + 1),
+             "entity": labels[k], "body": ids[k]}
+            for k in range(len(ids))
+        ]
+
+        with open(os.path.join(folder, "cage.json"), "w") as f:
+            json.dump({
+                "circuit_number": cn,
+                "bars": bars,
+                "ns": cage["ns"],
+                "antiperiodic": cage["antiperiodic"],
+                "coil_type": cage["ctype"],
+                "R_er": cage["R_er"],
+                "L_er": cage["L_er"],
+                "file": "cage.definitions",
+            }, f, indent=2)
+
+        return (
+            "Rotor cage written to:\n%s\n"
+            "cage.definitions (circuit %d, %d bars = components 1..%d), "
+            "cage.json" % (folder, cn, len(ids), len(ids))
+        )
+
+    # --------------------------------------------------------
+
+    def run_script(self, script, script_path):
+        """
+        Run the generated script. The module elmer_circuitbuilder is
+        imported from the installed packages; the folder is only needed
+        when it is not installed. FreeCAD's Python first, then the system
+        Python.
+        """
+
+        builder = self.builder_dir.text().strip()
+
+        added = False
+
+        if builder and builder not in sys.path:
+            sys.path.insert(0, builder)
+            added = True
+
+        try:
+
+            namespace = {"__name__": "__main__", "__file__": script_path}
+
+            try:
+                exec(compile(script, script_path, "exec"), namespace)
+                return
+
+            except SystemExit as e:
+
+                if e.code not in (None, 0):
+                    raise RuntimeError(
+                        "The circuit script exited with code %s." % e.code
+                    )
+
+                return
+
+            except ImportError as e:
+
+                import_error = e
+
+        finally:
+
+            if added and builder in sys.path:
+                sys.path.remove(builder)
+
+        # FreeCAD's Python does not know the module: try the system Python
+        if self.run_with_system_python(script_path):
+            return
+
+        raise RuntimeError(
+            "elmer_circuitbuilder could not be imported by FreeCAD's "
+            "Python (%s) nor by the system Python.\nInstall it for the "
+            "system Python, or set the folder that contains "
+            "elmer_circuitbuilder.py. The script was saved, so you can "
+            "also run it yourself:\n%s" % (import_error, script_path)
+        )
+
+    # --------------------------------------------------------
+
+    def run_with_system_python(self, script_path):
+        """
+        Run the script with python3 / python of the system. True if it
+        worked, False if the module was not found; an error is raised for
+        any other failure.
+        """
+
+        for exe in ("python3", "python", "py"):
+
+            python = shutil.which(exe)
+
+            if not python:
+                continue
+
+            try:
+
+                result = subprocess.run(
+                    [python, script_path],
+                    cwd=os.path.dirname(script_path),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=120
+                )
+
+            except Exception:
+                continue
+
+            if result.returncode == 0:
+                return True
+
+            output = result.stdout or ""
+
+            if "No module named" in output or "ImportError" in output:
+                continue
+
+            raise RuntimeError(
+                "The circuit script failed (%s):\n%s"
+                % (python, output.strip()[-1500:])
+            )
+
+        return False
+
+    # ========================================================
+    # TAB 3: ROTOR CAGE
+    # ========================================================
+
+    def build_cage_tab(self):
+
+        cage = self.data["cage"]
+
+        self.cage_loading = True
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        self.cage_enabled = QtWidgets.QCheckBox(
+            "Include a rotor cage circuit (every bar is a coil with 1 turn)"
+        )
+        self.cage_enabled.setChecked(cage["enabled"])
+
+        lay.addWidget(self.cage_enabled)
+
+        form = QtWidgets.QFormLayout()
+
+        self.cage_ns = QtWidgets.QSpinBox()
+        self.cage_ns.setRange(1, 1000)
+        self.cage_ns.setValue(cage["ns"])
+
+        self.cage_anti = QtWidgets.QCheckBox(
+            "Antiperiodic (1-pole symmetry sector); unchecked = periodic"
+        )
+        self.cage_anti.setChecked(cage["antiperiodic"])
+        self.cage_anti.setToolTip(
+            "Checked: terminal 1 is connected to 2' and 2 to 1' "
+            "(antiperiodic boundary).\n"
+            "Unchecked: 1 to 1' and 2 to 2' (periodic boundary)."
+        )
+
+        self.cage_ctype = QtWidgets.QComboBox()
+        self.cage_ctype.addItems(["Stranded", "Massive"])
+        self.cage_ctype.setCurrentText(cage["ctype"])
+
+        self.cage_R = SciEdit(cage["R_er"])
+        self.cage_L = SciEdit(cage["L_er"])
+
+        self.cage_write_er = QtWidgets.QCheckBox(
+            "Write R_er and L_er at the top of cage.definitions"
+        )
+        self.cage_write_er.setChecked(cage["write_er"])
+
+        form.addRow("Number of slices (ns):", self.cage_ns)
+        form.addRow(self.cage_anti)
+        form.addRow("Coil type:", self.cage_ctype)
+        form.addRow("End ring resistance R_er [Ohm]:", self.cage_R)
+        form.addRow("End ring inductance L_er [H]:", self.cage_L)
+        form.addRow(self.cage_write_er)
+
+        lay.addLayout(form)
+
+        self.cage_info = QtWidgets.QLabel("")
+        self.cage_info.setWordWrap(True)
+
+        lay.addWidget(self.cage_info)
+
+        lay.addWidget(QtWidgets.QLabel(
+            "Bars in order around the rotor. Bar 1 and the last bar are "
+            "the bars closest to the periodic boundaries:"
+        ))
+
+        self.cage_table = QtWidgets.QTableWidget(0, 4)
+        self.cage_table.setHorizontalHeaderLabels(
+            ["Component", "Bar", "Entity", "Body (mesh.names)"]
+        )
+        self.cage_table.verticalHeader().setVisible(False)
+        self.cage_table.horizontalHeader().setStretchLastSection(True)
+        self.cage_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows
+        )
+        self.cage_table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers
+        )
+        self.cage_table.currentCellChanged.connect(self.cage_highlight)
+
+        lay.addWidget(self.cage_table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("Add entities...", self.cage_add_entities),
+            ("Remove", self.cage_remove),
+            ("Up", lambda: self.cage_move(-1)),
+            ("Down", lambda: self.cage_move(1)),
+            ("Sort (bar1, bar2, ...)", self.cage_sort),
+            ("Reverse", self.cage_reverse),
+            ("Refresh ids", self.refresh_cage_table),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        lay.addLayout(row)
+
+        write_b = QtWidgets.QPushButton("Write cage definitions")
+        write_b.setMinimumHeight(34)
+        write_b.clicked.connect(self.write_cage_only)
+
+        lay.addWidget(write_b)
+
+        self.cage_loading = False
+
+        for w in (self.cage_enabled, self.cage_anti, self.cage_write_er):
+            w.stateChanged.connect(self.on_cage_edited)
+
+        self.cage_ns.valueChanged.connect(self.on_cage_edited)
+        self.cage_ctype.currentIndexChanged.connect(self.on_cage_edited)
+        self.cage_R.editingFinished.connect(self.on_cage_edited)
+        self.cage_L.editingFinished.connect(self.on_cage_edited)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def on_cage_edited(self, *args):
+
+        if self.cage_loading:
+            return
+
+        self.collect_cage()
+
+        self.update_cage_info()
+
+    # --------------------------------------------------------
+
+    def collect_cage(self):
+        """Cage widgets -> data (and the document)."""
+
+        if not hasattr(self, "cage_write_er") or self.cage_loading:
+            return
+
+        cage = self.data["cage"]
+
+        cage["enabled"] = self.cage_enabled.isChecked()
+        cage["ns"] = self.cage_ns.value()
+        cage["antiperiodic"] = self.cage_anti.isChecked()
+        cage["ctype"] = self.cage_ctype.currentText()
+        cage["R_er"] = self.cage_R.value()
+        cage["L_er"] = self.cage_L.value()
+        cage["write_er"] = self.cage_write_er.isChecked()
+
+        save_circuit_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def update_cage_info(self):
+
+        cage = self.data["cage"]
+
+        n = len(cage["entities"])
+
+        n_circ = len(self.data["circuits"])
+
+        if cage["enabled"]:
+
+            text = (
+                "%d bars = Elmer components 1..%d (RB1..RB%d).  "
+                "Cage circuit number: %d (the builder circuits are "
+                "1..%d).  Coils of the circuits tab must be numbered "
+                "from %d: use 'Renumber coils'."
+                % (n, n, n, n_circ + 1, n_circ, n + 1)
+            )
+
+        else:
+
+            text = "The rotor cage is not active."
+
+        self.cage_info.setText(text)
+
+    # --------------------------------------------------------
+
+    def refresh_cage_table(self):
+
+        doc = self.doc()
+
+        cage = self.data["cage"]
+
+        # forget entities that were deleted
+        cage["entities"] = [
+            n for n in cage["entities"] if doc.getObject(n) is not None
+        ]
+
+        try:
+            bodies = self.body_ids()
+        except Exception:
+            bodies = None
+
+        t = self.cage_table
+
+        t.blockSignals(True)
+        t.setRowCount(len(cage["entities"]))
+
+        for r, name in enumerate(cage["entities"]):
+
+            label = entity_label(doc.getObject(name))
+
+            body = bodies.get(label) if bodies is not None else None
+
+            texts = [
+                str(r + 1), "RB%d" % (r + 1), label,
+                "-" if body is None else str(body)
+            ]
+
+            for c, text in enumerate(texts):
+                t.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+        t.blockSignals(False)
+
+        self.update_cage_info()
+
+    # --------------------------------------------------------
+
+    def cage_highlight(self, row, col, prev_row, prev_col):
+
+        names = self.data["cage"]["entities"]
+
+        if row < 0 or row >= len(names):
+            return
+
+        try:
+
+            ent = self.doc().getObject(names[row])
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+
+    def cage_changed(self):
+        """Entities of the cage changed: save and refresh."""
+
+        save_circuit_data(self.doc(), self.data)
+
+        self.refresh_cage_table()
+
+        self.refresh_cd_entities()
+
+    # --------------------------------------------------------
+
+    def cage_add_entities(self):
+
+        doc = self.doc()
+
+        cage = self.data["cage"]
+
+        current = list(cage["entities"])
+
+        usage = coil_entity_usage(self.data)
+
+        for e in current:
+            usage.pop(e, None)
+
+        for o in get_cds(doc) + get_bfs(doc):
+            for e in o.Entities:
+                usage.setdefault(e.Name, "current density " + o.Label)
+
+        dlg = EntityPicker(
+            self, "Entities of the rotor bars",
+            get_surface_entities(doc), set(current), usage
+        )
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        chosen = dlg.selected_names()
+
+        cage["entities"] = [n for n in current if n in chosen] + \
+            [n for n in chosen if n not in current]
+
+        self.cage_changed()
+
+    # --------------------------------------------------------
+
+    def cage_remove(self):
+
+        r = self.cage_table.currentRow()
+
+        names = self.data["cage"]["entities"]
+
+        if 0 <= r < len(names):
+            del names[r]
+            self.cage_changed()
+
+    # --------------------------------------------------------
+
+    def cage_move(self, step):
+
+        r = self.cage_table.currentRow()
+
+        names = self.data["cage"]["entities"]
+
+        j = r + step
+
+        if r < 0 or j < 0 or j >= len(names):
+            return
+
+        names[r], names[j] = names[j], names[r]
+
+        self.cage_changed()
+
+        self.cage_table.setCurrentCell(j, 0)
+
+    # --------------------------------------------------------
+
+    def cage_sort(self):
+
+        doc = self.doc()
+
+        names = self.data["cage"]["entities"]
+
+        names.sort(key=lambda n: natural_key(entity_label(doc.getObject(n))))
+
+        self.cage_changed()
+
+    # --------------------------------------------------------
+
+    def cage_reverse(self):
+
+        self.data["cage"]["entities"].reverse()
+
+        self.cage_changed()
+
+    # --------------------------------------------------------
+
+    def write_cage_only(self):
+
+        try:
+
+            self.collect_cage()
+            self.store_settings()
+
+            cage = self.data["cage"]
+
+            if len(cage["entities"]) < 2:
+                raise RuntimeError("Add at least 2 bars first.")
+
+            if not cage["enabled"]:
+                raise RuntimeError(
+                    "Tick 'Include a rotor cage circuit' first."
+                )
+
+            bodies = self.body_ids()
+
+            folder = os.path.join(self.project_folder(), "circuits")
+
+            os.makedirs(folder, exist_ok=True)
+
+            msg = self.write_cage_definitions(bodies, folder)
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Excitation", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Excitation", str(e)
+            )
+
+    # ========================================================
+    # TAB 4: GENERAL BODY FORCE
+    # ========================================================
+
+    def build_bf_tab(self):
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Body forces:"))
+
+        self.bf_list = QtWidgets.QListWidget()
+        self.bf_list.currentItemChanged.connect(self.on_bf_changed)
+        left.addWidget(self.bf_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("New", self.bf_new),
+            ("Duplicate", self.bf_duplicate),
+            ("Delete", self.bf_delete),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        right = QtWidgets.QVBoxLayout()
+
+        form = QtWidgets.QFormLayout()
+
+        self.bf_name = QtWidgets.QLineEdit()
+
+        form.addRow("Name:", self.bf_name)
+
+        right.addLayout(form)
+
+        trow = QtWidgets.QHBoxLayout()
+
+        self.bf_template = QtWidgets.QComboBox()
+
+        for label, text in BF_TEMPLATES:
+            self.bf_template.addItem(label, text)
+
+        insert_b = QtWidgets.QPushButton("Insert")
+        insert_b.clicked.connect(self.bf_insert)
+
+        trow.addWidget(QtWidgets.QLabel("Template:"))
+        trow.addWidget(self.bf_template, 1)
+        trow.addWidget(insert_b)
+
+        right.addLayout(trow)
+
+        self.bf_text = QtWidgets.QPlainTextEdit()
+        self.bf_text.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        self.bf_text.setMinimumHeight(140)
+
+        right.addWidget(self.bf_text)
+
+        hint = QtWidgets.QLabel(
+            "Any Elmer Body Force keywords, one per line (SI units, "
+            "MATC allowed). They are written to <project>/excitations/"
+            "<name>.sif and belong to the entities ticked below. The "
+            "voltage / current sources of circuits are in the Circuits "
+            "tab."
+        )
+        hint.setWordWrap(True)
+
+        right.addWidget(hint)
+
+        self.bf_panel = AssignPanel(
+            "Entities that use this body force",
+            lambda: (
+                self.doc().getObject(self.bf_loaded)
+                if self.bf_loaded else None
+            ),
+            lambda: get_bfs(self.doc()),
+            lambda e: (
+                "      [circuit coil %s]" % coil_entity_usage(self.data)[e.Name]
+                if e.Name in coil_entity_usage(self.data) else ""
+            )
+        )
+
+        right.addWidget(self.bf_panel, 1)
+
+        write_button = QtWidgets.QPushButton("Write body force files")
+        write_button.setMinimumHeight(34)
+        write_button.clicked.connect(self.write_cd_files)
+
+        right.addWidget(write_button)
+
+        main.addLayout(left, 1)
+        main.addLayout(right, 3)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_bf_list(self, select=None):
+
+        doc = self.doc()
+
+        self.bf_list.blockSignals(True)
+        self.bf_list.clear()
+
+        for o in get_bfs(doc):
+            item = QtWidgets.QListWidgetItem(o.Label)
+            item.setData(QtCore.Qt.UserRole, o.Name)
+            self.bf_list.addItem(item)
+
+        self.bf_list.blockSignals(False)
+
+        target = select or self.bf_loaded
+
+        row = 0
+
+        for i in range(self.bf_list.count()):
+            if self.bf_list.item(i).data(QtCore.Qt.UserRole) == target:
+                row = i
+
+        self.bf_loaded = None
+
+        if self.bf_list.count():
+            self.bf_list.setCurrentRow(row)
+            self.on_bf_changed(self.bf_list.currentItem(), None)
+        else:
+            self.bf_name.setText("")
+            self.bf_text.setPlainText("")
+            self.bf_panel.refresh()
+
+    # --------------------------------------------------------
+
+    def on_bf_changed(self, current, previous):
+
+        if self.bf_loaded:
+            self.save_bf_loaded()
+
+        if current is None:
+            self.bf_loaded = None
+            self.bf_panel.refresh()
+            return
+
+        obj = self.doc().getObject(current.data(QtCore.Qt.UserRole))
+
+        if obj is None:
+            return
+
+        self.bf_loaded = obj.Name
+
+        self.bf_name.setText(obj.Label)
+        self.bf_text.setPlainText(getattr(obj, BF_MARKER))
+
+        self.bf_panel.refresh()
+
+    # --------------------------------------------------------
+
+    def save_bf_loaded(self):
+
+        if not self.bf_loaded:
+            return
+
+        doc = self.doc()
+
+        obj = doc.getObject(self.bf_loaded)
+
+        if obj is None:
+            return
+
+        setattr(obj, BF_MARKER, self.bf_text.toPlainText())
+
+        label = unique_bf_label(doc, self.bf_name.text(), exclude=obj)
+
+        if label != obj.Label:
+
+            obj.Label = label
+
+            self.bf_list.blockSignals(True)
+
+            for i in range(self.bf_list.count()):
+                item = self.bf_list.item(i)
+                if item.data(QtCore.Qt.UserRole) == obj.Name:
+                    item.setText(label)
+
+            self.bf_list.blockSignals(False)
+
+            self.bf_name.setText(label)
+
+    # --------------------------------------------------------
+
+    def bf_new(self):
+
+        self.save_bf_loaded()
+
+        obj = create_bf(self.doc(), "BodyForce", "Current Density = Real 0")
+
+        self.refresh_bf_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def bf_duplicate(self):
+
+        if not self.bf_loaded:
+            return
+
+        self.save_bf_loaded()
+
+        src = self.doc().getObject(self.bf_loaded)
+
+        obj = create_bf(
+            self.doc(), src.Label + "_copy", getattr(src, BF_MARKER)
+        )
+
+        self.refresh_bf_list(select=obj.Name)
+
+    # --------------------------------------------------------
+
+    def bf_delete(self):
+
+        if not self.bf_loaded:
+            return
+
+        obj = self.doc().getObject(self.bf_loaded)
+
+        if obj is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete", "Delete '%s'?" % obj.Label
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.bf_loaded = None
+
+        self.doc().removeObject(obj.Name)
+
+        self.refresh_bf_list()
+
+    # --------------------------------------------------------
+
+    def bf_insert(self):
+
+        text = self.bf_template.currentData()
+
+        if not text:
+            return
+
+        current = self.bf_text.toPlainText()
+
+        if current and not current.endswith("\n"):
+            current += "\n"
+
+        self.bf_text.setPlainText(current + text + "\n")
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+            self.save_cd_loaded()
+            self.save_bf_loaded()
+            self.collect_circuit()
+            self.collect_cage()
+            self.store_settings()
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Excitation",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_excitation_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_excitation_dialog = ExcitationDialog(Gui.getMainWindow())
+    Gui._elmer_excitation_dialog.show()

@@ -1,0 +1,1081 @@
+# -*- coding: utf-8 -*-
+# MachineGeometry.FCMacro
+#
+# Opens a machine template (.FCStd with a spreadsheet) and edits its
+# parameters in 4 tabs:
+#   1. Stator       2. Rotor       3. Stator slot       4. Rotor slot
+#
+# The macro reads/writes spreadsheet aliases and applies the selected
+# stator/rotor slot sketch to a PartDesign Pocket in the corresponding Body.
+#
+# Edit the ALIAS table below so the names match your spreadsheet.
+import os
+import re
+import shutil
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide6 import QtWidgets, QtCore, QtGui
+# ------------------------------------------------------------
+# CONFIGURATION  -  adapt to your spreadsheet
+# ------------------------------------------------------------
+# Name or label of the spreadsheet. Empty = automatic detection.
+SHEET_NAME = ""
+# parameter  ->  alias in the spreadsheet
+ALIAS = {
+    "stator_outer_diameter": "S_Dso",
+    "stator_inner_diameter": "S_Dsi",
+    "stator_slots":          "S_Q",
+    "pole_pairs":            "S_p",
+    "stack_length":          "S_Lstk",
+    "shaft_diameter":        "R_Dsh",
+    "airgap":                "R_g",
+    "rotor_slots":           "R_Q",
+    "stator_slot_type":      "SS_Type",
+    "rotor_slot_type":       "RS_Type",
+    "skew_angle":            "Skw",
+}
+# permanent magnet rotor (checkbox in the Rotor tab):
+#   parameter -> (alias, text, unit, decimals)
+PM_ALIAS = {
+    "magnet_thickness": ("h_m",       "Magnet thickness:",  " mm", 3),
+    "pole_arc_ratio":   ("alpha_p",   "Pole arc ratio:",    "",    3),
+    "magnet_width":     ("w_m",       "Magnet width:",      " mm", 3),
+    "magnet_bridge":    ("PM_Bridge", "Magnet bridge:",     " mm", 3),
+}
+# images of the whole machine in the Stator / Rotor tabs:
+#   stator_<template name>.png   and   rotor_<template name>.png
+# searched in the folder of the template, then in the template folder
+# (and its sub folders 'Images' / 'images').
+STATOR_IMAGE_PREFIX = "stator_"
+ROTOR_IMAGE_PREFIX = "rotor_"
+# slot parameters: prefix + "B1".."B5" and prefix + "H1".."H5"
+STATOR_SLOT_PREFIX = "SS_"      # SS_B1 ... SS_H5
+ROTOR_SLOT_PREFIX = "RS_"       # RS_B1 ... RS_H5
+# slot images: \<template folder>/S_Slots/SS_Type1.png, SS_Type2.png ...
+#              \<template folder>/R_Slots/RS_Type1.png, RS_Type2.png ...
+STATOR_FOLDER = "S_Slots"
+ROTOR_FOLDER = "R_Slots"
+# 3D template object names. Slot sketches may live in separate groups;
+# they are found anywhere in the active document by their Labels.
+STATOR_BODY_NAME = "Stator"
+ROTOR_BODY_NAME = "Rotor"
+CAGE_BODY_NAME = "Cage"
+STATOR_TYPE_PREFIX = "SS_Type"
+ROTOR_TYPE_PREFIX = "RS_Type"
+STATOR_POCKET_NAME = "MG_StatorPocket"
+ROTOR_POCKET_NAME = "MG_RotorPocket"
+STATOR_PATTERN_NAME = "MG_StatorPolarPattern"
+ROTOR_PATTERN_NAME = "MG_RotorPolarPattern"
+CAGE_PATTERN_NAME = "MG_CagePolarPattern"
+ROTOR_HELIX_NAME = "MG_RotorSubtractiveHelix"
+CAGE_PAD_NAME = "MG_CageBarsPad"
+CAGE_HELIX_NAME = "MG_CageAdditiveHelix"
+N_B = 5
+N_H = 5
+# settings are remembered between sessions
+PARAMS = App.ParamGet(
+    "User parameter:BaseApp/Preferences/Macros/MachineGeometry"
+)
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+def find_sheet(doc):
+    """Return the spreadsheet of the document (or None)."""
+    if doc is None:
+        return None
+    sheets = [
+        o for o in doc.Objects if o.TypeId == "Spreadsheet::Sheet"
+    ]
+    if not sheets:
+        return None
+    if SHEET_NAME:
+        for s in sheets:
+            if s.Name == SHEET_NAME or s.Label == SHEET_NAME:
+                return s
+    # prefer the sheet that contains our aliases
+    probe = ALIAS["stator_outer_diameter"]
+    for s in sheets:
+        try:
+            if s.getCellFromAlias(probe):
+                return s
+        except Exception:
+            pass
+    return sheets[0]
+def read_alias(sheet, alias):
+    """Numeric value of an alias, or None if missing / not numeric."""
+    try:
+        addr = sheet.getCellFromAlias(alias)
+        if not addr:
+            return None
+        value = sheet.get(addr)
+        return float(getattr(value, "Value", value))
+    except Exception:
+        return None
+def write_alias(sheet, alias, value, integer=False):
+    """Write a number to an alias, keeping the unit already in the cell."""
+    try:
+        addr = sheet.getCellFromAlias(alias)
+        if not addr:
+            return False
+        contents = sheet.getContents(addr)
+        unit = ""
+        m = re.match(
+            r"^=?\s*[-+]?[0-9.]+(?:[eE][-+]?\d+)?\s*([A-Za-z]+)?\s*$",
+            contents or ""
+        )
+        if m and m.group(1) and not integer:
+            unit = " " + m.group(1)
+        if integer:
+            text = str(int(round(value)))
+        else:
+            text = "%.10g" % value
+        sheet.set(addr, text + unit)
+        return True
+    except Exception:
+        return False
+def trailing_number(text):
+    m = re.search(r"(\d+)$", text or "")
+    return int(m.group(1)) if m else None
+# ------------------------------------------------------------
+# IMAGE LABEL
+# ------------------------------------------------------------
+class ImageLabel(QtWidgets.QLabel):
+    def __init__(self):
+        super().__init__()
+        self.pix = None
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.setMinimumSize(300, 300)
+        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored,
+            QtWidgets.QSizePolicy.Ignored
+        )
+    def set_image(self, path):
+        pix = QtGui.QPixmap(path) if path and os.path.isfile(path) \
+            else QtGui.QPixmap()
+        self.pix = pix if not pix.isNull() else None
+        self.refresh()
+    def refresh(self):
+        if self.pix is None:
+            self.setPixmap(QtGui.QPixmap())
+            self.setText("No image")
+            return
+        self.setPixmap(
+            self.pix.scaled(
+                self.size() - QtCore.QSize(8, 8),
+                QtCore.Qt.KeepAspectRatio,
+                QtCore.Qt.SmoothTransformation
+            )
+        )
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.refresh()
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+class MachineGeometryDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Machine Geometry")
+        self.setMinimumWidth(1000)
+        self.template_stem = ""
+        self.fields = {}       # parameter name -> spin box
+        self.slots = {}        # "stator"/"rotor" -> dict of widgets
+        layout = QtWidgets.QVBoxLayout(self)
+        title = QtWidgets.QLabel("Machine Geometry")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+        layout.addWidget(self.build_files_group())
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self.build_stator_tab(), "Stator")
+        self.tabs.addTab(self.build_rotor_tab(), "Rotor")
+        self.tabs.addTab(
+            self.build_slot_tab("stator", STATOR_SLOT_PREFIX),
+            "Stator slot"
+        )
+        self.tabs.addTab(
+            self.build_slot_tab("rotor", ROTOR_SLOT_PREFIX),
+            "Rotor slot"
+        )
+        layout.addWidget(self.tabs)
+        # buttons
+        row = QtWidgets.QHBoxLayout()
+        reload_button = QtWidgets.QPushButton("Reload from spreadsheet")
+        reload_button.clicked.connect(self.load_from_sheet)
+        apply_button = QtWidgets.QPushButton(
+            "Apply to spreadsheet and recompute"
+        )
+        apply_button.setMinimumHeight(36)
+        apply_button.clicked.connect(self.apply_to_sheet)
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.clicked.connect(self.close)
+        row.addWidget(reload_button)
+        row.addWidget(apply_button)
+        row.addWidget(close_button)
+        layout.addLayout(row)
+        # log
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(110)
+        layout.addWidget(self.log)
+        self.scan_templates()
+        self.refresh_slot_types()
+        self.update_derived()
+        if find_sheet(App.ActiveDocument) is not None:
+            self.load_from_sheet()
+    # --------------------------------------------------------
+    # LOG
+    # --------------------------------------------------------
+    def write_log(self, message):
+        self.log.appendPlainText(str(message))
+    # --------------------------------------------------------
+    # FILES: templates + images
+    # --------------------------------------------------------
+    def build_files_group(self):
+        group = QtWidgets.QGroupBox("Template and images")
+        grid = QtWidgets.QGridLayout(group)
+        # template folder
+        grid.addWidget(QtWidgets.QLabel("Template folder:"), 0, 0)
+        self.template_dir = QtWidgets.QLineEdit(
+            PARAMS.GetString("TemplateDir", "")
+        )
+        self.template_dir.editingFinished.connect(
+            self.template_dir_changed
+        )
+        browse_t = QtWidgets.QPushButton("Browse")
+        browse_t.clicked.connect(self.browse_template_dir)
+        grid.addWidget(self.template_dir, 0, 1)
+        grid.addWidget(browse_t, 0, 2)
+        # template list
+        grid.addWidget(QtWidgets.QLabel("Template:"), 1, 0)
+        self.template_combo = QtWidgets.QComboBox()
+        open_button = QtWidgets.QPushButton("Open (saves a copy)")
+        open_button.clicked.connect(self.open_template)
+        self.template_combo.currentIndexChanged.connect(
+            self.template_selected
+        )
+        grid.addWidget(self.template_combo, 1, 1)
+        grid.addWidget(open_button, 1, 2)
+        # active document
+        use_active = QtWidgets.QPushButton(
+            "Use the active FreeCAD document"
+        )
+        use_active.clicked.connect(self.load_from_sheet)
+        grid.addWidget(use_active, 2, 1)
+        grid.setColumnStretch(1, 1)
+        return group
+    # --------------------------------------------------------
+    def browse_template_dir(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Template folder",
+            self.template_dir.text() or os.path.expanduser("~")
+        )
+        if d:
+            self.template_dir.setText(d)
+            self.template_dir_changed()
+    # --------------------------------------------------------
+    def template_selected(self, _index=0):
+        self.template_stem = ""
+        self.update_machine_images()
+    # --------------------------------------------------------
+    def template_dir_changed(self):
+        self.scan_templates()
+        self.refresh_slot_types()
+        self.update_machine_images()
+    # --------------------------------------------------------
+    def scan_templates(self):
+        folder = os.path.expanduser(self.template_dir.text().strip())
+        PARAMS.SetString("TemplateDir", self.template_dir.text().strip())
+        self.template_combo.blockSignals(True)
+        self.template_combo.clear()
+        self.template_combo.blockSignals(False)
+        if not os.path.isdir(folder):
+            return
+        found = []
+        base_depth = folder.rstrip(os.sep).count(os.sep)
+        for root, dirs, files in os.walk(folder):
+            if root.count(os.sep) - base_depth >= 2:
+                dirs[:] = []
+            for f in files:
+                if f.lower().endswith(".fcstd"):
+                    found.append(os.path.join(root, f))
+        found.sort(key=lambda p: natural_key(p))
+        self.template_combo.blockSignals(True)
+        for path in found:
+            self.template_combo.addItem(
+                os.path.relpath(path, folder), path
+            )
+        self.template_combo.blockSignals(False)
+        self.template_stem = ""
+        self.update_machine_images()
+        self.write_log("%d template(s) found." % len(found))
+    # --------------------------------------------------------
+    def open_template(self):
+        try:
+            src = self.template_combo.currentData()
+            if not src:
+                raise RuntimeError("No template selected.")
+            os.makedirs(DEFAULT_PROJECTS, exist_ok=True)
+            default = os.path.join(
+                DEFAULT_PROJECTS, os.path.basename(src)
+            )
+            dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Save a copy of the template as",
+                default,
+                "FreeCAD document (*.FCStd)"
+            )
+            if not dest:
+                return
+            if not dest.lower().endswith(".fcstd"):
+                dest += ".FCStd"
+            if os.path.abspath(dest) == os.path.abspath(src):
+                raise RuntimeError(
+                    "Choose a different file: the template itself "
+                    "must not be overwritten."
+                )
+            shutil.copyfile(src, dest)
+            doc = App.openDocument(dest)
+            App.setActiveDocument(doc.Name)
+            self.template_stem = os.path.splitext(os.path.basename(src))[0]
+            self.update_machine_images()
+            self.write_log("Opened: " + dest)
+            self.refresh_slot_types()
+            self.load_from_sheet()
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(
+                self, "Machine Geometry", str(e)
+            )
+    # --------------------------------------------------------
+    # MACHINE IMAGES  (stator_<template>.png / rotor_<template>.png)
+    # --------------------------------------------------------
+    def current_template_stem(self):
+        """Name (without extension) of the template in use."""
+        if getattr(self, "template_stem", ""):
+            return self.template_stem
+        path = self.template_combo.currentData()
+        if path:
+            return os.path.splitext(os.path.basename(path))[0]
+        return ""
+    # --------------------------------------------------------
+    def find_machine_image(self, prefix):
+        stem = self.current_template_stem()
+        if not stem:
+            return None
+        folders = []
+        path = self.template_combo.currentData()
+        if path:
+            folders.append(os.path.dirname(path))
+        root = os.path.expanduser(self.template_dir.text().strip())
+        if root:
+            folders += [root, os.path.join(root, "Images"),
+                        os.path.join(root, "images")]
+        wanted = (prefix + stem + ".png").lower()
+        for folder in folders:
+            if not os.path.isdir(folder):
+                continue
+            for f in os.listdir(folder):
+                if f.lower() == wanted:
+                    return os.path.join(folder, f)
+        return None
+    # --------------------------------------------------------
+    def update_machine_images(self):
+        self.stator_image.set_image(
+            self.find_machine_image(STATOR_IMAGE_PREFIX))
+        self.rotor_image.set_image(
+            self.find_machine_image(ROTOR_IMAGE_PREFIX))
+    # --------------------------------------------------------
+    # TABS: STATOR / ROTOR
+    # --------------------------------------------------------
+    def float_spin(self, minimum=0.0, maximum=100000.0, decimals=3,
+                   value=0.0, suffix=""):
+        spin = QtWidgets.QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(decimals)
+        spin.setValue(value)
+        if suffix:
+            spin.setSuffix(suffix)
+        return spin
+    # --------------------------------------------------------
+    def int_spin(self, minimum=0, maximum=100000, value=0):
+        spin = QtWidgets.QSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setValue(value)
+        return spin
+    # --------------------------------------------------------
+    def build_stator_tab(self):
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QHBoxLayout(page)
+        form = QtWidgets.QFormLayout()
+        outer.addLayout(form, 0)
+        self.stator_image = ImageLabel()
+        outer.addWidget(self.stator_image, 1)
+        self.fields["stator_outer_diameter"] = self.float_spin(
+            value=300.0, suffix=" mm"
+        )
+        self.fields["stator_inner_diameter"] = self.float_spin(
+            value=180.0, suffix=" mm"
+        )
+        self.fields["stator_slots"] = self.int_spin(1, 1000, 36)
+        self.fields["pole_pairs"] = self.int_spin(1, 500, 2)
+        self.fields["stack_length"] = self.float_spin(
+            value=100.0, suffix=" mm"
+        )
+        form.addRow("Outer diameter:",
+                    self.fields["stator_outer_diameter"])
+        form.addRow("Inner diameter:",
+                    self.fields["stator_inner_diameter"])
+        form.addRow("Number of slots:", self.fields["stator_slots"])
+        form.addRow("Pole pairs:", self.fields["pole_pairs"])
+        form.addRow("Stack length (transient / torque):",
+                    self.fields["stack_length"])
+        for key in ("stator_inner_diameter",):
+            self.fields[key].valueChanged.connect(self.update_derived)
+        return page
+    # --------------------------------------------------------
+    def build_rotor_tab(self):
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QHBoxLayout(page)
+        form = QtWidgets.QFormLayout()
+        outer.addLayout(form, 0)
+        self.rotor_image = ImageLabel()
+        outer.addWidget(self.rotor_image, 1)
+        self.fields["shaft_diameter"] = self.float_spin(
+            value=60.0, suffix=" mm"
+        )
+        self.fields["airgap"] = self.float_spin(
+            value=0.5, decimals=4, suffix=" mm"
+        )
+        self.fields["rotor_slots"] = self.int_spin(0, 1000, 28)
+        self.skew_enabled = QtWidgets.QCheckBox("Enable rotor skew")
+        self.skew_enabled.setChecked(PARAMS.GetBool("EnableRotorSkew", False))
+        self.skew_spin = self.float_spin(value=3.0, decimals=3, suffix=" deg")
+        self.skew_spin.setValue(PARAMS.GetFloat("Skw", 3.0))
+        self.skew_spin.setEnabled(self.skew_enabled.isChecked())
+        self.skew_enabled.toggled.connect(self.skew_mode_changed)
+        self.skew_spin.valueChanged.connect(
+            lambda value: PARAMS.SetFloat("Skw", value)
+        )
+        self.rotor_outer_label = QtWidgets.QLabel("")
+        form.addRow("Shaft (inner) diameter:",
+                    self.fields["shaft_diameter"])
+        form.addRow("Air gap length:", self.fields["airgap"])
+        form.addRow("Number of slots:", self.fields["rotor_slots"])
+        form.addRow(self.skew_enabled)
+        form.addRow("Skew angle (Skw):", self.skew_spin)
+        form.addRow("Rotor outer diameter (calculated):",
+                    self.rotor_outer_label)
+        self.fields["airgap"].valueChanged.connect(self.update_derived)
+        # permanent magnet rotor
+        self.pm_check = QtWidgets.QCheckBox("PM rotor (permanent magnets)")
+        self.pm_check.toggled.connect(self.pm_toggled)
+        form.addRow(self.pm_check)
+        self.pm_fields = {}
+        for key, (alias, text, unit, dec) in PM_ALIAS.items():
+            spin = self.float_spin(decimals=dec, suffix=unit)
+            spin.setToolTip("Spreadsheet alias: " + alias)
+            spin.setEnabled(False)
+            self.pm_fields[key] = spin
+            form.addRow(text, spin)
+        self.pm_fields["pole_arc_ratio"].setRange(0.0, 1.0)
+        self.pm_fields["pole_arc_ratio"].setSingleStep(0.05)
+        return page
+    # --------------------------------------------------------
+    def pm_toggled(self, on):
+        for spin in self.pm_fields.values():
+            spin.setEnabled(bool(on))
+    # --------------------------------------------------------
+    def update_derived(self):
+        dsi = self.fields["stator_inner_diameter"].value()
+        g = self.fields["airgap"].value()
+        self.rotor_outer_label.setText("%.3f mm" % (dsi - 2.0 * g))
+    # --------------------------------------------------------
+    # TABS: SLOTS
+    # --------------------------------------------------------
+    def build_slot_tab(self, side, prefix):
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+        left = QtWidgets.QVBoxLayout()
+        left.addWidget(QtWidgets.QLabel("Slot type:"))
+        combo = QtWidgets.QComboBox()
+        left.addWidget(combo)
+        grid = QtWidgets.QGridLayout()
+        b_spins = []
+        h_spins = []
+        for i in range(max(N_B, N_H)):
+            if i < N_B:
+                spin = self.float_spin(suffix=" mm")
+                grid.addWidget(QtWidgets.QLabel("B%d" % (i + 1)), i, 0)
+                grid.addWidget(spin, i, 1)
+                b_spins.append(spin)
+            if i < N_H:
+                spin = self.float_spin(suffix=" mm")
+                grid.addWidget(QtWidgets.QLabel("H%d" % (i + 1)), i, 2)
+                grid.addWidget(spin, i, 3)
+                h_spins.append(spin)
+        left.addLayout(grid)
+        left.addStretch(1)
+        image = ImageLabel()
+        main.addLayout(left, 0)
+        main.addWidget(image, 1)
+        combo.currentIndexChanged.connect(
+            lambda _i, s=side: self.slot_type_changed(s)
+        )
+        self.slots[side] = {
+            "prefix": prefix,
+            "combo": combo,
+            "B": b_spins,
+            "H": h_spins,
+            "image": image,
+        }
+        return page
+    # --------------------------------------------------------
+    def slot_image_files(self, side):
+        """PNG files of one side inside S_Slots or R_Slots."""
+        root = os.path.expanduser(self.template_dir.text().strip())
+        folder = os.path.join(
+            root, STATOR_FOLDER if side == "stator" else ROTOR_FOLDER
+        )
+        if not os.path.isdir(folder):
+            return []
+        files = [
+            os.path.join(folder, f) for f in os.listdir(folder)
+            if f.lower().endswith(".png")
+        ]
+        files.sort(key=lambda p: natural_key(os.path.basename(p)))
+        return files
+    # --------------------------------------------------------
+    def document_slot_sketches(self, side):
+        """Find slot sketches anywhere in the document by their Label."""
+        doc = App.ActiveDocument
+        if doc is None:
+            return {}
+        prefix = STATOR_TYPE_PREFIX if side == "stator" else ROTOR_TYPE_PREFIX
+        found = {}
+        pattern = re.compile(r"^%s\d+$" % re.escape(prefix))
+        for obj in doc.Objects:
+            if obj.TypeId != "Sketcher::SketchObject":
+                continue
+            if pattern.match(obj.Label):
+                found[obj.Label] = obj
+        return found
+    # --------------------------------------------------------
+    def refresh_slot_types(self):
+        """Populate each combo from real document sketches, using PNGs as fallback."""
+        for side, s in self.slots.items():
+            combo = s["combo"]
+            previous = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            sketches = self.document_slot_sketches(side)
+            s["sketches"] = sketches
+            files = self.slot_image_files(side)
+            s["image_map"] = {
+                os.path.splitext(os.path.basename(path))[0]: path
+                for path in files
+            }
+            if sketches:
+                names = sorted(sketches.keys(), key=natural_key)
+            else:
+                # Allows the dialog to open before a template is loaded.
+                names = sorted(s["image_map"].keys(), key=natural_key)
+            for name in names:
+                combo.addItem(name, name)
+            if not names:
+                combo.addItem("(no slot sketches found)", None)
+            index = combo.findData(previous)
+            combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+            combo.blockSignals(False)
+            self.update_slot_image(side)
+    # --------------------------------------------------------
+    def update_slot_image(self, side):
+        s = self.slots[side]
+        stem = s["combo"].currentData()
+        path = s.get("image_map", {}).get(stem)
+        s["image"].set_image(path)
+    # --------------------------------------------------------
+    def find_body(self, doc, side):
+        name = STATOR_BODY_NAME if side == "stator" else ROTOR_BODY_NAME
+        body = doc.getObject(name)
+        if body is None:
+            for obj in doc.Objects:
+                if obj.TypeId == "PartDesign::Body" and obj.Label == name:
+                    body = obj
+                    break
+        if body is None or body.TypeId != "PartDesign::Body":
+            raise RuntimeError("PartDesign Body '%s' was not found." % name)
+        return body
+    # --------------------------------------------------------
+    def stack_length_mm(self, doc):
+        # Use the current GUI value so a changed stack length is respected
+        # even before the user presses Apply to spreadsheet.
+        length = self.fields["stack_length"].value()
+        if length <= 0:
+            raise RuntimeError("S_Lstk (stack length) must be positive.")
+        return length
+    # --------------------------------------------------------
+    def skew_mode_changed(self, enabled):
+        self.skew_spin.setEnabled(enabled)
+        PARAMS.SetBool("EnableRotorSkew", enabled)
+        if App.ActiveDocument is not None:
+            try:
+                self.apply_rotor_and_cage()
+            except Exception as e:
+                self.write_log("Rotor skew update: " + str(e))
+
+    # --------------------------------------------------------
+    def find_named_body(self, doc, name):
+        body = doc.getObject(name)
+        if body is None:
+            for obj in doc.Objects:
+                if obj.TypeId == "PartDesign::Body" and obj.Label == name:
+                    body = obj
+                    break
+        if body is None or body.TypeId != "PartDesign::Body":
+            raise RuntimeError("PartDesign Body '%s' was not found." % name)
+        return body
+
+    def find_body(self, doc, side):
+        name = STATOR_BODY_NAME if side == "stator" else ROTOR_BODY_NAME
+        return self.find_named_body(doc, name)
+
+    # --------------------------------------------------------
+    def stack_length_mm(self, doc):
+        length = self.fields["stack_length"].value()
+        if length <= 0:
+            raise RuntimeError("S_Lstk (stack length) must be positive.")
+        return length
+
+    # --------------------------------------------------------
+    def delete_generated(self, body, names):
+        """Remove generated downstream features before their profile copies."""
+        doc = body.Document
+        for name in names:
+            obj = doc.getObject(name)
+            if obj is not None:
+                doc.removeObject(obj.Name)
+        doc.recompute()
+        # Remove only our tagged profile copies; never touch master sketches.
+        for obj in list(body.Group):
+            if getattr(obj, "MG_GeneratedProfile", False):
+                doc.removeObject(obj.Name)
+        doc.recompute()
+
+    # --------------------------------------------------------
+    def copy_profile_into_body(self, doc, body, source, side):
+        profile = doc.copyObject(source, False)
+        if profile is None:
+            raise RuntimeError("Could not copy slot sketch '%s'." % source.Label)
+        profile.Label = "MG_%s_Profile_%s" % (side.capitalize(), source.Label)
+        if "MG_GeneratedProfile" not in profile.PropertiesList:
+            profile.addProperty(
+                "App::PropertyBool", "MG_GeneratedProfile", "MachineGeometry"
+            )
+        profile.MG_GeneratedProfile = True
+        body.addObject(profile)
+        profile.Visibility = False
+        return profile
+
+    # --------------------------------------------------------
+    def check_feature_solid(self, feature, description):
+        self_doc = feature.Document
+        self_doc.recompute()
+        if feature.Shape.isNull() or len(feature.Shape.Solids) == 0:
+            raise RuntimeError(
+                "%s produced no solid. Check the selected slot sketch, "
+                "its position, and the existing Body geometry." % description
+            )
+
+    # --------------------------------------------------------
+    def create_polar_pattern(self, body, feature, name, label, occurrences):
+        if int(occurrences) < 1:
+            raise RuntimeError("%s occurrence count must be at least 1." % label)
+        pattern = body.newObject("PartDesign::PolarPattern", name)
+        pattern.Label = label
+        pattern.Originals = [feature]
+        # The machine axis is the Body's global Z origin axis.
+        origin = body.Origin
+        z_axis = origin.OriginFeatures[2]
+        pattern.Axis = (z_axis, [""])
+        pattern.Angle = 360.0
+        pattern.Occurrences = int(occurrences)
+        body.Tip = pattern
+        body.Document.recompute()
+        self.check_feature_solid(pattern, label)
+        return pattern
+
+    # --------------------------------------------------------
+    def set_helix_mode(self, helix):
+        if "Mode" in helix.PropertiesList:
+            try:
+                choices = helix.getEnumerationsOfProperty("Mode")
+            except Exception:
+                choices = []
+            preferred = "pitch-height-angle"
+            if choices:
+                match = next(
+                    (x for x in choices if x.lower() == preferred), None
+                )
+                helix.Mode = match if match else choices[0]
+            else:
+                helix.Mode = preferred
+
+    # --------------------------------------------------------
+    def create_rotor_pocket(self, doc, body, source):
+        profile = self.copy_profile_into_body(doc, body, source, "rotor")
+        pocket = body.newObject("PartDesign::Pocket", ROTOR_POCKET_NAME)
+        pocket.Label = "Rotor Slot Pocket"
+        pocket.Profile = profile
+        pocket.Length = self.stack_length_mm(doc)
+        pocket.Reversed = True
+        pocket.Midplane = False
+        body.Tip = pocket
+        doc.recompute()
+        self.check_feature_solid(pocket, "Rotor Pocket")
+        return pocket
+
+    # --------------------------------------------------------
+    def create_rotor_helix(self, doc, body, source):
+        profile = self.copy_profile_into_body(doc, body, source, "rotor")
+        helix = body.newObject("PartDesign::SubtractiveHelix", ROTOR_HELIX_NAME)
+        helix.Label = "Rotor Skew Subtractive Helix"
+        helix.Profile = profile
+        helix.ReferenceAxis = (profile, ["N_Axis"])
+        self.set_helix_mode(helix)
+        length = self.stack_length_mm(doc)
+        skew = self.skew_spin.value()
+        if skew <= 0:
+            raise RuntimeError("Skw must be greater than 0 degrees.")
+        helix.Pitch = (360.0 / skew) * length
+        helix.Height = length
+        helix.Angle = 0.0
+        if "LeftHanded" in helix.PropertiesList:
+            helix.LeftHanded = False
+        if "Reversed" in helix.PropertiesList:
+            helix.Reversed = False
+        body.Tip = helix
+        doc.recompute()
+        self.check_feature_solid(helix, "Rotor SubtractiveHelix")
+        return helix
+
+    # --------------------------------------------------------
+    def create_cage_bars(self, doc, body, source, skewed):
+        profile = self.copy_profile_into_body(doc, body, source, "cage")
+        length = self.stack_length_mm(doc)
+        if skewed:
+            feature = body.newObject(
+                "PartDesign::AdditiveHelix", CAGE_HELIX_NAME
+            )
+            feature.Label = "Cage Bars Skew Additive Helix"
+            feature.Profile = profile
+            feature.ReferenceAxis = (profile, ["N_Axis"])
+            self.set_helix_mode(feature)
+            skew = self.skew_spin.value()
+            if skew <= 0:
+                raise RuntimeError("Skw must be greater than 0 degrees.")
+            feature.Pitch = (360.0 / skew) * length
+            feature.Height = length
+            feature.Angle = 0.0
+            if "LeftHanded" in feature.PropertiesList:
+                feature.LeftHanded = False
+            if "Reversed" in feature.PropertiesList:
+                feature.Reversed = False
+        else:
+            feature = body.newObject("PartDesign::Pad", CAGE_PAD_NAME)
+            feature.Label = "Cage Bars Pad"
+            feature.Profile = profile
+            feature.Length = length
+            feature.Reversed = False
+            feature.Midplane = False
+        body.Tip = feature
+        doc.recompute()
+        self.check_feature_solid(
+            feature, "Cage bars " + ("AdditiveHelix" if skewed else "Pad")
+        )
+        return feature
+
+    # --------------------------------------------------------
+    def apply_stator_slot(self):
+        doc = App.ActiveDocument
+        source_label = self.slots["stator"]["combo"].currentData()
+        if not source_label:
+            return
+        source = self.document_slot_sketches("stator").get(source_label)
+        if source is None:
+            raise RuntimeError("Stator slot sketch '%s' was not found." % source_label)
+        body = self.find_body(doc, "stator")
+        self.delete_generated(
+            body, [STATOR_PATTERN_NAME, STATOR_POCKET_NAME]
+        )
+        profile = self.copy_profile_into_body(doc, body, source, "stator")
+        pocket = body.newObject("PartDesign::Pocket", STATOR_POCKET_NAME)
+        pocket.Label = "Stator Slot Pocket"
+        pocket.Profile = profile
+        pocket.Length = self.stack_length_mm(doc)
+        pocket.Reversed = True
+        pocket.Midplane = False
+        body.Tip = pocket
+        doc.recompute()
+        self.check_feature_solid(pocket, "Stator Pocket")
+        pattern = self.create_polar_pattern(
+            body, pocket, STATOR_PATTERN_NAME, "Stator 360° Slot Pattern",
+            self.fields["stator_slots"].value()
+        )
+        self.write_log(
+            "Stator: %s -> Pocket -> 360° pattern (%d occurrences)."
+            % (source_label, self.fields["stator_slots"].value())
+        )
+
+    # --------------------------------------------------------
+    def apply_rotor_and_cage(self):
+        doc = App.ActiveDocument
+        if doc is None:
+            return
+        source_label = self.slots["rotor"]["combo"].currentData()
+        if not source_label:
+            return
+        source = self.document_slot_sketches("rotor").get(source_label)
+        if source is None:
+            raise RuntimeError("Rotor slot sketch '%s' was not found." % source_label)
+
+        rotor = self.find_body(doc, "rotor")
+        cage = self.find_named_body(doc, CAGE_BODY_NAME)
+        skewed = self.skew_enabled.isChecked()
+        rotor_names = [
+            ROTOR_PATTERN_NAME, ROTOR_POCKET_NAME, ROTOR_HELIX_NAME
+        ]
+        cage_names = [
+            CAGE_PATTERN_NAME, CAGE_PAD_NAME, CAGE_HELIX_NAME
+        ]
+        self.delete_generated(rotor, rotor_names)
+        self.delete_generated(cage, cage_names)
+
+        if skewed:
+            rotor_feature = self.create_rotor_helix(doc, rotor, source)
+            rotor_desc = "SubtractiveHelix"
+            cage_feature = self.create_cage_bars(doc, cage, source, True)
+            cage_desc = "AdditiveHelix"
+        else:
+            rotor_feature = self.create_rotor_pocket(doc, rotor, source)
+            rotor_desc = "Pocket"
+            cage_feature = self.create_cage_bars(doc, cage, source, False)
+            cage_desc = "Pad"
+
+        self.create_polar_pattern(
+            rotor, rotor_feature, ROTOR_PATTERN_NAME,
+            "Rotor 360° Slot Pattern", self.fields["rotor_slots"].value()
+        )
+        self.create_polar_pattern(
+            cage, cage_feature, CAGE_PATTERN_NAME,
+            "Cage 360° Bar Pattern", self.fields["rotor_slots"].value()
+        )
+        self.write_log(
+            "Rotor: %s -> %s -> 360° pattern (%d). Cage: %s -> %s -> "
+            "360° pattern (%d)."
+            % (source_label, rotor_desc, self.fields["rotor_slots"].value(),
+               cage_desc, self.fields["rotor_slots"].value())
+        )
+
+    # --------------------------------------------------------
+    def apply_slot_pocket(self, side):
+        """Compatibility wrapper used by the slot-type selection callbacks."""
+        if side == "stator":
+            self.apply_stator_slot()
+        else:
+            self.apply_rotor_and_cage()
+
+    # --------------------------------------------------------
+    def apply_selected_slots(self):
+        """Apply stator slots, rotor slots, and cage bars."""
+        if self.slots["stator"]["combo"].currentData():
+            self.apply_stator_slot()
+        if self.slots["rotor"]["combo"].currentData():
+            self.apply_rotor_and_cage()
+        if App.ActiveDocument is not None:
+            App.ActiveDocument.recompute()
+
+    # --------------------------------------------------------
+    def slot_type_changed(self, side):
+        self.update_slot_image(side)
+        if App.ActiveDocument is not None:
+            try:
+                self.apply_slot_pocket(side)
+            except Exception as e:
+                self.write_log("%s slot: %s" % (side.capitalize(), e))
+
+    # --------------------------------------------------------
+    def index_of_number(self, side, number):
+        """Combo index of the type whose name ends with this number."""
+        combo = self.slots[side]["combo"]
+        for i in range(combo.count()):
+            if trailing_number(combo.itemData(i)) == number:
+                return i
+        return None
+    # --------------------------------------------------------
+    # SPREADSHEET  <->  GUI
+    # --------------------------------------------------------
+    def get_sheet(self):
+        doc = App.ActiveDocument
+        if doc is None:
+            raise RuntimeError(
+                "No active document. Open a template first."
+            )
+        sheet = find_sheet(doc)
+        if sheet is None:
+            raise RuntimeError(
+                "No spreadsheet found in the active document."
+            )
+        return doc, sheet
+    # --------------------------------------------------------
+    def load_from_sheet(self):
+        try:
+            doc, sheet = self.get_sheet()
+        except Exception as e:
+            self.write_log(str(e))
+            return
+        self.refresh_slot_types()
+        skew_value = read_alias(sheet, ALIAS["skew_angle"])
+        if skew_value is not None:
+            self.skew_spin.setValue(skew_value)
+        missing = []
+        for key, spin in self.fields.items():
+            value = read_alias(sheet, ALIAS[key])
+            if value is None:
+                missing.append(ALIAS[key])
+                continue
+            spin.setValue(value)
+        # permanent magnet rotor: ticked when the aliases exist
+        found_pm = False
+        for key, spin in self.pm_fields.items():
+            value = read_alias(sheet, PM_ALIAS[key][0])
+            if value is not None:
+                spin.setValue(value)
+                found_pm = True
+        self.pm_check.setChecked(found_pm)
+        for side, s in self.slots.items():
+            prefix = s["prefix"]
+            # Slot type is selected from the spreadsheet alias when available.
+            index = None
+            value = read_alias(sheet, ALIAS[side + "_slot_type"])
+            if value is not None:
+                index = self.index_of_number(side, int(round(value)))
+            if index is not None:
+                s["combo"].blockSignals(True)
+                s["combo"].setCurrentIndex(index)
+                s["combo"].blockSignals(False)
+                self.update_slot_image(side)
+            for i, spin in enumerate(s["B"]):
+                alias = "%sB%d" % (prefix, i + 1)
+                v = read_alias(sheet, alias)
+                if v is None:
+                    missing.append(alias)
+                else:
+                    spin.setValue(v)
+            for i, spin in enumerate(s["H"]):
+                alias = "%sH%d" % (prefix, i + 1)
+                v = read_alias(sheet, alias)
+                if v is None:
+                    missing.append(alias)
+                else:
+                    spin.setValue(v)
+        self.update_derived()
+        try:
+            self.apply_selected_slots()
+        except Exception as e:
+            self.write_log("3D slot application: " + str(e))
+        self.write_log(
+            "Loaded from '%s' (%s)." % (sheet.Label, doc.Label)
+        )
+        if missing:
+            self.write_log(
+                "Aliases not found: " + ", ".join(missing)
+            )
+    # --------------------------------------------------------
+    def validate(self):
+        f = {k: s.value() for k, s in self.fields.items()}
+        dro = f["stator_inner_diameter"] - 2.0 * f["airgap"]
+        if f["stator_outer_diameter"] <= f["stator_inner_diameter"]:
+            raise ValueError(
+                "Stator outer diameter must be larger than the "
+                "inner diameter."
+            )
+        if f["airgap"] <= 0:
+            raise ValueError("Air gap must be larger than 0.")
+        if self.skew_enabled.isChecked() and self.skew_spin.value() <= 0:
+            raise ValueError("Skw must be greater than 0 degrees.")
+        if dro <= f["shaft_diameter"]:
+            raise ValueError(
+                "Rotor outer diameter (%.3f) must be larger than "
+                "the shaft diameter." % dro
+            )
+    # --------------------------------------------------------
+    def apply_to_sheet(self):
+        try:
+            doc, sheet = self.get_sheet()
+            self.validate()
+            PARAMS.SetBool("EnableRotorSkew", self.skew_enabled.isChecked())
+            PARAMS.SetFloat("Skw", self.skew_spin.value())
+            written = 0
+            missing = []
+            def put(alias, value, integer=False):
+                nonlocal written
+                if write_alias(sheet, alias, value, integer):
+                    written += 1
+                else:
+                    missing.append(alias)
+            skew_alias = ALIAS["skew_angle"]
+            if write_alias(sheet, skew_alias, self.skew_spin.value()):
+                written += 1
+            integer_keys = ("stator_slots", "pole_pairs", "rotor_slots")
+            for key, spin in self.fields.items():
+                put(ALIAS[key], spin.value(), key in integer_keys)
+            if self.pm_check.isChecked():
+                for key, spin in self.pm_fields.items():
+                    put(PM_ALIAS[key][0], spin.value())
+            for side, s in self.slots.items():
+                prefix = s["prefix"]
+                # optional: type number, ignored if the alias is absent
+                number = trailing_number(s["combo"].currentData())
+                if number is not None:
+                    write_alias(
+                        sheet, ALIAS[side + "_slot_type"], number, True
+                    )
+                for i, spin in enumerate(s["B"]):
+                    put("%sB%d" % (prefix, i + 1), spin.value())
+                for i, spin in enumerate(s["H"]):
+                    put("%sH%d" % (prefix, i + 1), spin.value())
+            sheet.recompute()
+            doc.recompute()
+            self.apply_selected_slots()
+            self.write_log(
+                "%d parameter(s) written, document recomputed."
+                % written
+            )
+            if missing:
+                self.write_log(
+                    "Aliases not found (not written): "
+                    + ", ".join(missing)
+                )
+            try:
+                Gui.SendMsgToActiveView("ViewFit")
+            except Exception:
+                pass
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(
+                self, "Machine Geometry", str(e)
+            )
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+try:
+    Gui._machine_geometry_dialog.close()
+except Exception:
+    pass
+Gui._machine_geometry_dialog = MachineGeometryDialog(Gui.getMainWindow())
+Gui._machine_geometry_dialog.show()

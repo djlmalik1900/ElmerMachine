@@ -1,0 +1,501 @@
+#  Extract one pole / symmetry half from selected 3D bodies
+#  Low-memory version
+#
+#  Main changes vs. the original:
+#   - removes duplicate / intermediate objects from the selection
+#     (Body + its Pads/Pockets/Sketches, App::Part containers, ...)
+#   - removes the very expensive  clipped.check(True)  call
+#   - fuzzy boolean (tolerance) to avoid OCC blow-ups on coincident faces
+#   - undo is disabled while running (undo keeps a full copy of every shape)
+#   - cheap bounding-box tests: skips bodies outside the cut and copies
+#     bodies that are fully inside the XY half without any boolean
+#   - warns about "mesh-like" bodies with a huge number of faces
+#   - frees memory and refreshes the GUI after every body
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import math
+import gc
+
+try:
+    from PySide import QtWidgets
+except ImportError:
+    from PySide6 import QtWidgets
+
+
+# ==========================================
+# SETTINGS
+# ==========================================
+
+FUZZY_TOLERANCE = 1e-5     # mm, helps with coincident faces on the cut planes
+HEAVY_FACE_LIMIT = 5000    # bodies above this face count trigger a warning
+CONTAINER_TYPES = (
+    "App::Part",
+    "App::DocumentObjectGroup",
+    "App::Origin",
+    "App::Line",
+    "App::Plane",
+)
+
+
+def msg(text):
+    App.Console.PrintMessage(str(text) + "\n")
+
+
+def warn(text):
+    App.Console.PrintWarning(str(text) + "\n")
+
+
+# ==========================================
+# 1. GET SELECTED GEOMETRY (cleaned)
+# ==========================================
+
+doc = App.ActiveDocument
+
+if doc is None:
+    raise Exception("No active FreeCAD document!")
+
+selection = Gui.Selection.getSelection()
+
+if not selection:
+    QtWidgets.QMessageBox.warning(
+        None, "3D Geometry Extraction", "Select your 3D bodies first."
+    )
+    raise Exception("Nothing selected.")
+
+# Keep only real solids, drop containers, sketches, datums, etc.
+candidates = []
+seen = set()
+
+for obj in selection:
+
+    if obj.Name in seen:
+        continue
+    seen.add(obj.Name)
+
+    if obj.TypeId in CONTAINER_TYPES:
+        continue
+
+    if not hasattr(obj, "Shape"):
+        continue
+
+    shape = obj.Shape
+
+    if shape.isNull() or not shape.Solids:
+        continue
+
+    candidates.append(obj)
+
+# Drop objects whose parent is also selected
+# (e.g. Pad/Pocket of a Body when the Body itself is selected,
+#  or the base objects of a Boolean/Fusion that is selected).
+candidate_names = set(o.Name for o in candidates)
+source_objects = []
+
+for obj in candidates:
+
+    parents = [p for p in obj.InListRecursive if p.Name in candidate_names]
+
+    if parents:
+        msg("Skipping '{}' (its parent '{}' is also selected)".format(
+            obj.Label, parents[0].Label))
+        continue
+
+    source_objects.append(obj)
+
+if not source_objects:
+    raise Exception("No valid solid geometry found in the selection.")
+
+msg("")
+msg("Bodies to process: {}".format(len(source_objects)))
+
+
+# ==========================================
+# 1b. WARN ABOUT VERY HEAVY BODIES
+# ==========================================
+
+heavy = [o for o in source_objects if len(o.Shape.Faces) > HEAVY_FACE_LIMIT]
+
+if heavy:
+
+    text = "These bodies have a very large number of faces\n" \
+           "(often meshes converted to solids). Booleans on them can use\n" \
+           "many GB of RAM:\n\n"
+
+    for o in heavy[:15]:
+        text += "  {}  ({} faces)\n".format(o.Label, len(o.Shape.Faces))
+
+    if len(heavy) > 15:
+        text += "  ... and {} more\n".format(len(heavy) - 15)
+
+    text += "\nSkip them?"
+
+    reply = QtWidgets.QMessageBox.question(
+        None, "Heavy geometry", text,
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No |
+        QtWidgets.QMessageBox.Cancel,
+        QtWidgets.QMessageBox.Yes
+    )
+
+    if reply == QtWidgets.QMessageBox.Cancel:
+        raise Exception("Cancelled.")
+
+    if reply == QtWidgets.QMessageBox.Yes:
+        heavy_names = set(o.Name for o in heavy)
+        source_objects = [o for o in source_objects if o.Name not in heavy_names]
+
+    if not source_objects:
+        raise Exception("Nothing left to process.")
+
+
+# ==========================================
+# 2. GET GEOMETRY BOUNDING BOX
+# ==========================================
+
+bbox = App.BoundBox(source_objects[0].Shape.BoundBox)
+
+for obj in source_objects[1:]:
+    bbox.add(obj.Shape.BoundBox)
+
+cx = (bbox.XMin + bbox.XMax) / 2.0
+cy = (bbox.YMin + bbox.YMax) / 2.0
+zmin = bbox.ZMin
+zmax = bbox.ZMax
+
+msg("")
+msg("Original geometry bounding box:")
+msg(bbox)
+
+
+# ==========================================
+# 3. SELECT EXTRACTION MODE
+# ==========================================
+
+modes = [
+    "Angular cut only",
+    "XY symmetry cut only",
+    "Angular + XY symmetry cut"
+]
+
+mode, ok = QtWidgets.QInputDialog.getItem(
+    None, "Extraction Mode", "Select extraction mode:", modes, 0, False
+)
+
+if not ok:
+    raise Exception("Cancelled.")
+
+angular_cut = mode in ("Angular cut only", "Angular + XY symmetry cut")
+cut_xy = mode in ("XY symmetry cut only", "Angular + XY symmetry cut")
+
+
+# ==========================================
+# 4. NUMBER OF POLES
+# ==========================================
+
+poles = 1
+pole_angle = 360.0
+
+if angular_cut:
+
+    poles, ok = QtWidgets.QInputDialog.getInt(
+        None, "Extract One Pole", "Number of motor poles:", 4, 2, 100, 2
+    )
+
+    if not ok:
+        raise Exception("Cancelled.")
+
+    pole_angle = 360.0 / poles
+
+
+# ==========================================
+# 5. STARTING ANGLE
+# ==========================================
+
+start_angle = 0.0
+end_angle = 360.0
+
+if angular_cut:
+
+    start_angle, ok = QtWidgets.QInputDialog.getDouble(
+        None, "Extract One Pole", "Starting angle (degrees):",
+        0.0, -360.0, 360.0, 3
+    )
+
+    if not ok:
+        raise Exception("Cancelled.")
+
+    end_angle = start_angle + pole_angle
+
+
+# ==========================================
+# 6. CENTER COORDINATES
+# ==========================================
+
+if angular_cut:
+
+    cx, ok = QtWidgets.QInputDialog.getDouble(
+        None, "Extraction Center", "Center X:", cx, -1e9, 1e9, 6
+    )
+    if not ok:
+        raise Exception("Cancelled.")
+
+    cy, ok = QtWidgets.QInputDialog.getDouble(
+        None, "Extraction Center", "Center Y:", cy, -1e9, 1e9, 6
+    )
+    if not ok:
+        raise Exception("Cancelled.")
+
+
+# ==========================================
+# 7. XY SYMMETRY DIRECTION
+# ==========================================
+
+keep_positive_z = True
+z_cut = 0.0
+
+if cut_xy:
+
+    z_cut, ok = QtWidgets.QInputDialog.getDouble(
+        None, "XY Cut Height",
+        "Z height of the cutting plane (mm):\n"
+        "Geometry spans Z = {:.4f} to {:.4f}\n"
+        "(middle = {:.4f})".format(zmin, zmax, (zmin + zmax) / 2.0),
+        0.0, -1e9, 1e9, 6
+    )
+
+    if not ok:
+        raise Exception("Cancelled.")
+
+    reply = QtWidgets.QMessageBox.question(
+        None, "XY Symmetry Direction",
+        "Keep the part above the cut?\n\n"
+        "Yes = Z >= {0:g}\nNo = Z <= {0:g}".format(z_cut),
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+        QtWidgets.QMessageBox.Yes
+    )
+
+    keep_positive_z = (reply == QtWidgets.QMessageBox.Yes)
+
+
+# ==========================================
+# 8. CALCULATE CUTTING DIMENSIONS
+# ==========================================
+
+corners = [
+    (bbox.XMin, bbox.YMin), (bbox.XMin, bbox.YMax),
+    (bbox.XMax, bbox.YMin), (bbox.XMax, bbox.YMax)
+]
+
+radius = max(math.hypot(x - cx, y - cy) for x, y in corners)
+radius = radius * 1.1 + 1.0
+
+z_margin = max((zmax - zmin) * 0.1, 1.0)
+
+if cut_xy:
+    if keep_positive_z:
+        z_bottom, z_top = z_cut, zmax + z_margin
+    else:
+        z_bottom, z_top = zmin - z_margin, z_cut
+else:
+    z_bottom, z_top = zmin - z_margin, zmax + z_margin
+
+height = z_top - z_bottom
+
+if height <= 0:
+    raise Exception(
+        "Invalid cutting height: the geometry is not on the chosen side "
+        "of Z = {}.".format(z_cut)
+    )
+
+
+# ==========================================
+# 9. CREATE CUTTING TOOL
+# ==========================================
+
+msg("")
+msg("Creating cutting tool...")
+
+if angular_cut:
+
+    a0 = math.radians(start_angle)
+    a1 = math.radians(end_angle)
+    am = math.radians(start_angle + pole_angle / 2.0)
+
+    center = App.Vector(cx, cy, z_bottom)
+    p1 = App.Vector(cx + radius * math.cos(a0), cy + radius * math.sin(a0), z_bottom)
+    p2 = App.Vector(cx + radius * math.cos(a1), cy + radius * math.sin(a1), z_bottom)
+    pm = App.Vector(cx + radius * math.cos(am), cy + radius * math.sin(am), z_bottom)
+
+    wire = Part.Wire([
+        Part.makeLine(center, p1),
+        Part.Arc(p1, pm, p2).toShape(),
+        Part.makeLine(p2, center)
+    ])
+
+    cutting_tool = Part.Face(wire).extrude(App.Vector(0, 0, height))
+
+else:
+
+    # Box just a bit larger than the geometry (no need for a huge box)
+    margin = max(bbox.XLength, bbox.YLength, 1.0) * 0.1 + 1.0
+
+    cutting_tool = Part.makeBox(
+        bbox.XLength + 2.0 * margin,
+        bbox.YLength + 2.0 * margin,
+        height,
+        App.Vector(bbox.XMin - margin, bbox.YMin - margin, z_bottom)
+    )
+
+if cutting_tool.isNull():
+    raise Exception("Failed to create cutting tool.")
+
+tool_bbox = cutting_tool.BoundBox
+
+
+# ==========================================
+# 10. EXTRACT EACH BODY INDIVIDUALLY
+# ==========================================
+
+msg("")
+msg("Starting individual body extraction...")
+
+results = []
+failed = []
+empty = []
+
+# Undo keeps a full copy of every new shape -> disable while running
+old_undo_mode = doc.UndoMode
+doc.UndoMode = 0
+
+total = len(source_objects)
+
+try:
+
+    for index, obj in enumerate(source_objects):
+
+        msg("")
+        msg("[{}/{}] Processing: {}".format(index + 1, total, obj.Label))
+
+        clipped = None
+
+        try:
+
+            shape = obj.Shape
+            obj_bbox = shape.BoundBox
+
+            # --- cheap test 1: completely outside the cutting tool
+            if not obj_bbox.intersect(tool_bbox):
+                empty.append(obj.Label)
+                msg("  Outside the cut region, skipped.")
+                continue
+
+            # --- cheap test 2 (XY-only): completely inside the kept half
+            fully_inside = False
+
+            if cut_xy and not angular_cut:
+                if keep_positive_z and obj_bbox.ZMin >= z_cut:
+                    fully_inside = True
+                elif not keep_positive_z and obj_bbox.ZMax <= z_cut:
+                    fully_inside = True
+
+            if fully_inside:
+                clipped = shape.copy()
+                msg("  Fully inside the kept half, copied without boolean.")
+            else:
+                clipped = shape.common([cutting_tool], FUZZY_TOLERANCE)
+
+            if clipped is None or clipped.isNull() or not clipped.Solids:
+                empty.append(obj.Label)
+                msg("  No intersection.")
+                continue
+
+            if not clipped.isValid():
+                warn("  Warning: result shape reported as invalid "
+                     "(kept anyway, check it).")
+
+            result = doc.addObject("Part::Feature", "SinglePole_{}".format(index + 1))
+            result.Label = "{} - Extracted".format(obj.Label)
+            result.Shape = clipped
+
+            results.append(result)
+
+            msg("  OK  | Solids: {} | Faces: {} | Volume: {:.3f}".format(
+                len(clipped.Solids), len(clipped.Faces), clipped.Volume))
+
+            # Hide the original right away (frees display work)
+            obj.Visibility = False
+
+        except Exception as e:
+
+            failed.append(obj.Label)
+            warn("  Failed: {} -> {}".format(obj.Label, e))
+
+        finally:
+
+            # release memory before the next body
+            clipped = None
+            shape = None
+            gc.collect()
+            Gui.updateGui()
+
+finally:
+
+    doc.UndoMode = old_undo_mode
+
+
+# ==========================================
+# 11. CHECK RESULTS
+# ==========================================
+
+if not results:
+    raise Exception("No bodies were successfully extracted.")
+
+doc.recompute()
+
+for result in results:
+    result.Visibility = True
+
+Gui.Selection.clearSelection()
+Gui.activeDocument().activeView().fitAll()
+
+
+# ==========================================
+# 12. FINAL REPORT
+# ==========================================
+
+msg("")
+msg("====================================")
+msg("       3D GEOMETRY EXTRACTION")
+msg("====================================")
+msg("Extraction mode: {}".format(mode))
+
+if angular_cut:
+    msg("Number of poles: {}".format(poles))
+    msg("Pole pitch: {}".format(pole_angle))
+    msg("Starting angle: {}".format(start_angle))
+    msg("Ending angle: {}".format(end_angle))
+    msg("Rotation center: {} {}".format(cx, cy))
+
+if cut_xy:
+    msg("XY symmetry cut: YES")
+    msg("Cut height Z: {}".format(z_cut))
+    msg("Kept half: {}".format("Above cut" if keep_positive_z else "Below cut"))
+else:
+    msg("XY symmetry cut: NO")
+
+msg("Z bottom: {}".format(z_bottom))
+msg("Z top: {}".format(z_top))
+msg("------------------------------------")
+msg("Bodies processed: {}".format(total))
+msg("Successfully extracted: {}".format(len(results)))
+msg("Empty intersections: {}".format(len(empty)))
+msg("Failed extractions: {}".format(len(failed)))
+
+if failed:
+    msg("------------------------------------")
+    msg("Failed objects:")
+    for name in failed:
+        msg("  " + name)
+
+msg("====================================")

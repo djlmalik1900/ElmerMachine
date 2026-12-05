@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <path id="shape1" d="M364.544 281.6 659.456 281.6C705.264706 281.6 742.4 318.735294 742.4 364.544L742.4 659.456C742.4 705.264706 705.264706 742.4 659.456 742.4L364.544 742.4C318.735294 742.4 281.6 705.264706 281.6 659.456L281.6 364.544C281.6 318.735294 318.735294 281.6 364.544 281.6Z" transform="matrix(2.175717 0 0 2.175717 -606.188854 -606.188854)" fill="#ff9500" stroke="none"/>
+  <path id="path1" d="M518.036825 1.631751 526.206219 1030.873977" transform="matrix(0.707107 -0.707107 -0.707107 -0.707107 506.427974 1282.165874)" fill="none" stroke="#fff" stroke-width="25" stroke-linecap="round"/>
+  <path id="path1-3" d="M518.036825 1.631751 526.206219 1030.873977" transform="matrix(-0.707107 -0.707107 0.707107 -0.707107 522.727509 1290.165874)" fill="none" stroke="#fff" stroke-width="25" stroke-linecap="round"/>
+  <path id="path1-2" d="M518.036825 1.631751 526.206219 1030.873977" transform="matrix(0 -1 1 0 10.494272 1074.130524)" fill="none" stroke="#fff" stroke-width="25" stroke-linecap="round"/>
+  <path id="path1-1" d="M518.036825 1.631751 526.206219 1030.873977" transform="translate(-7.459083 1.148936)" fill="none" stroke="#fff" stroke-width="25" stroke-linecap="round"/>
+  <polygon id="polygon1" points="510.577741,153.672668 746.318331,41.860065 805.869885,256.175123 518.577741,552.009002" fill="#36c" stroke="none"/>
+</svg>

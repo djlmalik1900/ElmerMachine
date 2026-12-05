@@ -1,0 +1,988 @@
+# -*- coding: utf-8 -*-
+"""
+WindingDesigner.FCMacro
+=======================
+Dialog-driven 3D stator winding generator for FreeCAD.
+
+Tabs
+  1. Single layer   - machine data + conductor/radius (auto from spreadsheet)
+  2. Double layer   - same, for a two-layer winding
+  3. Winding geometry - end-winding shape, placement, what to produce
+
+Only one of tab 1 / tab 2 is active at a time.
+
+Spreadsheet aliases read (any Spreadsheet in the active document):
+  S_Q   number of slots          S_p   number of pole pairs
+  S_Lstk stack length            S_Dsi stator inner diameter
+  SS_H1, SS_H2, SS_H3, SS_B2, SS_B3  slot dimensions
+
+Derived values (recalculated when machine data changes, editable afterwards)
+  single layer:
+    COND_RADIAL = SS_H3 - SS_B3/4
+    COND_WIDTH  = SS_B2 * 0.8
+    R_SLOT      = S_Dsi/2 + SS_H1 + SS_H2 + SS_B3/4 + COND_RADIAL/2
+  double layer (two conductors stacked in the slot, insulation between):
+    COND_RADIAL = (SS_H3 - SS_B3/4 - INSULATION) / 2
+    COND_WIDTH  = SS_B2 * 0.8
+    R_INNER     = S_Dsi/2 + SS_H1 + SS_H2 + SS_B3/4 + COND_RADIAL/2
+    R_OUTER     = R_INNER + COND_RADIAL + INSULATION
+  q     = S_Q / (2 * S_p * m)
+  pitch = S_Q / (2 * S_p)          (full pitch)
+
+Coil trajectory (like a form-wound coil): slot bar -> radial S-bend onto
+its end-winding level -> straight helix -> radial U-turn at the coil
+centre onto the other level. Nothing goes inside the bore (S_Dsi/2).
+
+The stack occupies z = Z_START .. Z_START + S_Lstk (default 0 .. S_Lstk).
+Slot 0 is centred at angle SLOT0_ANGLE (default 0 deg).
+
+Units: mm, degrees.
+"""
+
+import math
+
+PHASE_COLORS = {"A": (0.85, 0.25, 0.25), "B": (0.95, 0.75, 0.20),
+                "C": (0.25, 0.45, 0.85)}
+BELT_SEQ = ["+A", "-C", "+B", "-A", "+C", "-B"]   # 60-degree phase belts, m = 3
+
+# =====================================================================
+# Logging (Report view + dialog)
+# =====================================================================
+LOG_SINK = []
+
+
+def _emit(msg, warn=False):
+    for sink in LOG_SINK:
+        sink(msg, warn)
+    try:
+        import FreeCAD as App
+        (App.Console.PrintWarning if warn else App.Console.PrintMessage)(msg + "\n")
+    except ImportError:
+        print(msg)
+
+
+def _log(msg):
+    _emit(msg)
+
+
+def _warn(msg):
+    _emit("WARNING: " + msg, True)
+
+
+# =====================================================================
+# Vector helpers (plain tuples)
+# =====================================================================
+def _add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def _sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+def _mul(a, k): return (a[0] * k, a[1] * k, a[2] * k)
+def _len(a): return math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+def _unit(a):
+    l = _len(a)
+    return (a[0] / l, a[1] / l, a[2] / l) if l > 1e-12 else (0.0, 0.0, 0.0)
+def _rot(p, a):
+    c, s = math.cos(a), math.sin(a)
+    return (c * p[0] - s * p[1], s * p[0] + c * p[1], p[2])
+
+
+def smooth(s):
+    s = max(0.0, min(1.0, s))
+    return 0.5 * (1.0 - math.cos(math.pi * s))
+
+
+# =====================================================================
+# Derived values from machine data
+# =====================================================================
+def derive(layer, M, m=3, insulation=0.5):
+    """M: dict of machine data (S_Q, S_p, S_Lstk, S_Dsi, SS_*)."""
+    h = M["SS_H3"] - M["SS_B3"] / 4.0
+    base = M["S_Dsi"] / 2.0 + M["SS_H1"] + M["SS_H2"] + M["SS_B3"] / 4.0
+    out = {"cond_w": M["SS_B2"] * 0.8}
+    if layer == "single":
+        out["cond_rad"] = h
+        out["r_slot"] = base + h / 2.0
+    else:
+        cr = (h - insulation) / 2.0
+        out["cond_rad"] = cr
+        out["r_inner"] = base + cr / 2.0
+        out["r_outer"] = out["r_inner"] + cr + insulation
+    Q, p = int(M["S_Q"]), int(M["S_p"])
+    qf = Q / float(2 * p * m) if p > 0 and m > 0 else 1.0
+    out["q"] = max(1, int(round(qf)))
+    out["q_integer"] = abs(qf - round(qf)) < 1e-9
+    out["pitch"] = max(1, Q // (2 * p)) if p > 0 else 1
+    return out
+
+
+# =====================================================================
+# Geometry engine. All coordinates local: coil 0 at angle 0,
+# stack z = -L .. 0. Placement is applied at the end.
+# =====================================================================
+def prepare(P):
+    """Checks the input and sets the two end-winding levels.
+
+    Trajectory of one coil side (as in a form-wound / bar coil):
+      slot bar -> radial S-bend onto its end-winding level -> corner bend
+      -> straight helix on the level cylinder -> corner bend to axial at
+      the coil centre -> radial U-turn onto the other level.
+    All end-winding parts stay outside the bore: inner level >= bore +
+    COND_RADIAL/2 + CLEARANCE.
+    """
+    Q, q, y = int(P["Q"]), int(P["q"]), int(P["pitch"])
+    if Q < 2:
+        raise ValueError("S_Q must be >= 2")
+    if q < 1:
+        raise ValueError("q must be >= 1")
+    if not 1 <= y < Q:
+        raise ValueError("Coil pitch must be between 1 and S_Q-1")
+    if P["layer"] == "single":
+        if Q % (2 * q):
+            raise ValueError("Single layer: S_Q (%d) must be divisible by 2q (%d)."
+                             % (Q, 2 * q))
+        if y % (2 * q) != q:
+            ok = [p for p in range(1, Q) if p % (2 * q) == q]
+            raise ValueError("Not a valid single-layer winding: pitch mod (2q) "
+                             "must equal q. With q=%d use a pitch from %s"
+                             % (q, ok[:8]))
+    t, w, c = P["cond_rad"], P["cond_w"], P["clearance"]
+    if t <= 0 or w <= 0:
+        raise ValueError("Conductor dimensions must be > 0")
+
+    G = P["level_gap"] if P["level_gap"] > 0 else t + c
+    if G < t:
+        raise ValueError("LEVEL_GAP (%.2f) must be at least COND_RADIAL (%.2f)" % (G, t))
+    rc = 0.5 * (P["r_go"] + P["r_ret"])
+    r_min = P.get("r_bore", 0.0) + t / 2.0 + c       # keep out of the bore
+    P["G"] = G
+    P["r_lin"] = max(rc - G / 2.0, r_min)
+    P["r_lout"] = P["r_lin"] + G
+    P["tau"] = 2.0 * math.pi * P["r_lin"] / Q        # slot pitch on inner level
+
+    # radial S-bends out of the slot (two arcs, centre-line radius >= 0.65 t)
+    def jog(dr):
+        dr = abs(dr)
+        if dr < 1e-9:
+            return 0.0, 0.0, 0.0
+        R = max(0.65 * t, dr / 2.0)
+        gam = math.acos(max(-1.0, 1.0 - dr / (2.0 * R)))
+        return R, gam, 2.0 * R * math.sin(gam)
+    P["jog_go"] = jog(P["r_lin"] - P["r_go"])
+    P["jog_ret"] = jog(P["r_lout"] - P["r_ret"])
+    L_jog = max(P["jog_go"][2], P["jog_ret"][2])
+    P["se"] = max(P["straight_ext"], L_jog + max(1.0, 0.3 * w))
+    P["rb"] = P["bend_r"] if P["bend_r"] > 0 else 0.75 * w
+    return P
+
+
+def coil_offsets(P):
+    Q, q = int(P["Q"]), int(P["q"])
+    if P["layer"] == "single":
+        return sorted(set((k + 2 * q * j) % Q
+                          for j in range(Q // (2 * q)) for k in range(q)))
+    return list(range(Q))
+
+
+def min_angle(P):
+    """Smallest branch angle (w.r.t. the stack face) that keeps CLEARANCE
+    between parallel branches of neighbouring coils: tau*sin(b) >= w + c."""
+    s_min = 2 if (P["layer"] == "single" and int(P["q"]) == 1) else 1
+    need = P["cond_w"] + P["clearance"]
+    if need >= s_min * P["tau"]:
+        raise ValueError("COND_WIDTH + CLEARANCE (%.2f) too large for the slot pitch "
+                         "on the inner end-winding level (%.2f)."
+                         % (need, s_min * P["tau"]))
+    return math.asin(need / (s_min * P["tau"]))
+
+
+def design(P, beta):
+    """Key dimensions in the developed plane (x along the circumference at
+    the inner level, z axial, stack face at z = 0)."""
+    if not 0 < beta < math.radians(85):
+        raise ValueError("End angle must be between 0 and 85 deg")
+    RB, se = P["rb"], P["se"]
+    X = int(P["pitch"]) * P["tau"]
+    bx = RB * (1.0 - math.sin(beta))                  # x taken by one corner bend
+    if X / 2.0 < 2.0 * bx + 0.5:
+        raise ValueError("Coil pitch too small for this BEND_RADIUS / end angle")
+    z1 = se + RB * math.cos(beta)                     # end of slot corner bend
+    z2 = z1 + (X / 2.0 - 2.0 * bx) * math.tan(beta)   # start of apex bend
+    za = z2 + RB * math.cos(beta)                     # end of apex bend
+    zv = za + max(1.0, 0.3 * P["cond_w"])             # short straight, then U-turn
+    top = zv + P["G"] / 2.0 + P["cond_rad"] / 2.0
+    return dict(X=X, bx=bx, z1=z1, z2=z2, za=za, zv=zv, top=top)
+
+
+def centerline(P, beta):
+    g = design(P, beta)
+    RB, STEP, se = P["rb"], P["step"], P["se"]
+    X, r_lin, r_lout, G = g["X"], P["r_lin"], P["r_lout"], P["G"]
+    phi = math.pi / 2.0 - beta
+
+    def to3d(x, z, r):
+        th = x / r_lin
+        return (r * math.cos(th), r * math.sin(th), z)
+
+    def side(r_slot, r_lev, jg):
+        """(x, z, r) from the stack face to the start of the U-turn."""
+        pts = [(0.0, 0.0, r_slot)]
+        R, gam, Lj = jg
+        if Lj > 0:
+            sg = 1.0 if r_lev > r_slot else -1.0
+            n = max(4, int(R * gam / STEP) + 1)
+            for i in range(1, n + 1):
+                a = gam * i / n
+                pts.append((0.0, R * math.sin(a), r_slot + sg * R * (1 - math.cos(a))))
+            for i in range(n - 1, -1, -1):
+                a = gam * i / n
+                pts.append((0.0, Lj - R * math.sin(a), r_lev - sg * R * (1 - math.cos(a))))
+        if se > pts[-1][1] + 1e-6:
+            n = max(1, int((se - pts[-1][1]) / STEP))
+            z0 = pts[-1][1]
+            for i in range(1, n + 1):
+                pts.append((0.0, z0 + (se - z0) * i / n, r_lev))
+        # corner bend: axial -> inclined (turning right)
+        n = max(4, int(RB * phi / STEP) + 2)
+        for i in range(1, n + 1):
+            psi = math.pi - phi * i / n
+            pts.append((RB + RB * math.cos(psi), se + RB * math.sin(psi), r_lev))
+        # straight helix
+        x1, z1 = pts[-1][0], pts[-1][1]
+        x2, z2 = X / 2.0 - g["bx"], g["z2"]
+        n = max(2, int(math.hypot(x2 - x1, z2 - z1) / STEP))
+        for i in range(1, n + 1):
+            f = i / float(n)
+            pts.append((x1 + (x2 - x1) * f, z1 + (z2 - z1) * f, r_lev))
+        # apex corner bend: inclined -> axial (turning left)
+        cx, cz = x2 - RB * math.sin(beta), z2 + RB * math.cos(beta)
+        n = max(4, int(RB * phi / STEP) + 2)
+        for i in range(1, n + 1):
+            a0 = beta - math.pi / 2.0                       # start angle (rel. centre)
+            a = a0 + phi * i / n
+            pts.append((cx + RB * math.cos(a), cz + RB * math.sin(a), r_lev))
+        n = max(1, int((g["zv"] - g["za"]) / STEP))
+        for i in range(1, n + 1):
+            pts.append((X / 2.0, g["za"] + (g["zv"] - g["za"]) * i / n, r_lev))
+        return pts
+
+    left = side(P["r_go"], r_lin, P["jog_go"])
+    right = side(P["r_ret"], r_lout, P["jog_ret"])
+
+    top = [to3d(x, z, r) for (x, z, r) in left]
+    # radial U-turn from the inner to the outer level, at x = X/2
+    rcl, zv = 0.5 * (r_lin + r_lout), g["zv"]
+    npts = int(P["nose_pts"])
+    for i in range(1, npts):
+        u = i / float(npts)
+        top.append(to3d(X / 2.0, zv + 0.5 * G * math.sin(math.pi * u),
+                        rcl - 0.5 * G * math.cos(math.pi * u)))
+    for (x, z, r) in reversed(right):
+        top.append(to3d(X - x, z, r))
+
+    L = P["L"]
+    bottom = [(p[0], p[1], -L - p[2]) for p in reversed(top)]
+    loop = top + bottom
+    clean = [loop[0]]
+    for p in loop[1:]:
+        if _len(_sub(p, clean[-1])) > 1e-6:
+            clean.append(p)
+    if _len(_sub(clean[0], clean[-1])) < 1e-6:
+        clean.pop()
+    return clean
+
+
+def sections(P, loop):
+    """Rectangular sections: COND_WIDTH along the circumference,
+    COND_RADIAL radial (perpendicular to the path in the U-turn)."""
+    n = len(loop)
+    ha, hb = P["cond_rad"] / 2.0, P["cond_w"] / 2.0
+    out, w_prev = [], None
+    for i in range(n):
+        p, pa, pb = loop[i], loop[i - 1], loop[(i + 1) % n]
+        t = _unit(_add(_unit(_sub(pb, p)), _unit(_sub(p, pa))))
+        r = math.hypot(p[0], p[1])
+        et = (-p[1] / r, p[0] / r, 0.0)
+        k = et[0] * t[0] + et[1] * t[1] + et[2] * t[2]
+        w = _sub(et, _mul(t, k))
+        w = _unit(w) if _len(w) > 1e-6 else w_prev
+        if w_prev is not None and (w[0] * w_prev[0] + w[1] * w_prev[1]
+                                   + w[2] * w_prev[2]) < 0:
+            w = _mul(w, -1.0)
+        w_prev = w
+        nn = _unit(_cross(w, t))
+        out.append([_add(_add(p, _mul(nn, -ha)), _mul(w, -hb)),
+                    _add(_add(p, _mul(nn,  ha)), _mul(w, -hb)),
+                    _add(_add(p, _mul(nn,  ha)), _mul(w,  hb)),
+                    _add(_add(p, _mul(nn, -ha)), _mul(w,  hb))])
+    return out
+
+
+def min_gap(P, loop, secs, stop=None):
+    """Smallest gap between coil 0 and the nearest coils of the complete
+    winding in the end region (negative = overlap). The in-slot region is
+    fixed by the slot / layer insulation and is not checked.
+    Returns early as soon as the gap is below `stop`."""
+    n = len(loop)
+    Q = int(P["Q"])
+    ha, hb = P["cond_rad"] / 2.0, P["cond_w"] / 2.0
+    zlim = 0.5 * P["se"]
+    # densified sections along the end region
+    dens = []
+    for i in range(n):
+        j = (i + 1) % n
+        if loop[i][2] <= zlim and loop[j][2] <= zlim:
+            continue
+        m = max(1, int(math.ceil(_len(_sub(loop[j], loop[i])) / 0.6)))
+        for k in range(m):
+            f = k / float(m)
+            dens.append([_add(_mul(secs[i][c], 1.0 - f), _mul(secs[j][c], f))
+                         for c in range(4)])
+    frames, surf = [], []
+    for s in dens:
+        c = _mul(_add(_add(s[0], s[1]), _add(s[2], s[3])), 0.25)
+        nn = _unit(_sub(s[1], s[0]))
+        w = _unit(_sub(s[3], s[0]))
+        frames.append((c, nn, w, _cross(nn, w)))
+        for e in range(4):
+            p0, p1 = s[e], s[(e + 1) % 4]
+            for g in (0.0, 0.2, 0.4, 0.6, 0.8):
+                surf.append(_add(_mul(p0, 1.0 - g), _mul(p1, g)))
+    reach = math.hypot(ha, hb) + P["clearance"] + 1.0
+    reach2 = reach * reach
+    cell = reach
+    grid = {}
+    for idx, fr in enumerate(frames):
+        c = fr[0]
+        key = (int(math.floor(c[0] / cell)), int(math.floor(c[1] / cell)),
+               int(math.floor(c[2] / cell)))
+        grid.setdefault(key, []).append(idx)
+    best = 1e9
+    offs = [o for o in coil_offsets(P) if o != 0 and min(o, Q - o) <= 3]
+    offs.sort(key=lambda o: min(o, Q - o))
+    for j in offs:
+        ang = 2.0 * math.pi * j / Q
+        ca, sa = math.cos(ang), math.sin(ang)
+        for q0 in surf:
+            q = (ca * q0[0] - sa * q0[1], sa * q0[0] + ca * q0[1], q0[2])
+            kx = int(math.floor(q[0] / cell))
+            ky = int(math.floor(q[1] / cell))
+            kz = int(math.floor(q[2] / cell))
+            local = 1e9
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for idx in grid.get((kx + dx, ky + dy, kz + dz), ()):
+                            c, nn, w, t = frames[idx]
+                            v0, v1, v2 = q[0] - c[0], q[1] - c[1], q[2] - c[2]
+                            if v0 * v0 + v1 * v1 + v2 * v2 > reach2:
+                                continue
+                            if abs(v0 * t[0] + v1 * t[1] + v2 * t[2]) > 0.35:
+                                continue
+                            g = max(abs(v0 * nn[0] + v1 * nn[1] + v2 * nn[2]) - ha,
+                                    abs(v0 * w[0] + v1 * w[1] + v2 * w[2]) - hb)
+                            if g < local:
+                                local = g
+            if local < best:
+                best = local
+                if stop is not None and best < stop:
+                    return best
+    return best
+
+
+def build_geometry(P):
+    """Returns (loop, sections) of coil 0 in local coordinates
+    (slot 0 at angle 0, stack z = -L .. 0)."""
+    prepare(P)
+    target = P["clearance"] - 0.05             # sampling tolerance of the check
+    if P["end_angle"] > 0:
+        beta = math.radians(P["end_angle"])
+        loop = centerline(P, beta)
+        secs = sections(P, loop)
+        gap = min_gap(P, loop, secs)
+    else:
+        beta = min_angle(P)
+        for _ in range(30):                    # verify; steepen only if needed
+            try:
+                design(P, beta)
+            except ValueError:
+                beta += math.radians(1.0)
+                continue
+            loop = centerline(P, beta)
+            secs = sections(P, loop)
+            gap = min_gap(P, loop, secs, target)
+            if gap >= target:
+                break
+            beta += math.radians(1.0)
+        else:
+            raise ValueError("No collision-free end winding found: reduce the "
+                             "conductor width or BEND_RADIUS, or increase the pitch.")
+    g = design(P, beta)
+    P["alpha_used"] = math.degrees(beta)
+    P["gap"] = gap
+
+    t, w, c = P["cond_rad"], P["cond_w"], P["clearance"]
+    if P["G"] - t < c - 1e-9:
+        _warn("radial gap between end-winding levels = %.2f mm (< CLEARANCE)."
+              % (P["G"] - t))
+    if P["rb"] < w / 2.0:
+        _warn("BEND_RADIUS < COND_WIDTH/2: the corner bends fold onto themselves.")
+    tau_slot = 2.0 * math.pi * min(P["r_go"], P["r_ret"]) / int(P["Q"])
+    if w + c > tau_slot:
+        _warn("conductor wider than the slot pitch at the slot radius.")
+    if gap < target:
+        _warn("smallest gap to neighbouring coils = %.2f mm (< CLEARANCE)." % gap)
+
+    r_min = min(min(math.hypot(p[0], p[1]) for s in secs for p in s),
+                min(P["r_go"], P["r_ret"]) - t / 2.0)
+    _log("Winding                  : %s layer, S_Q=%d, q=%d, pitch=%d"
+         % (P["layer"], int(P["Q"]), int(P["q"]), int(P["pitch"])))
+    _log("Conductor (radial x tang): %.2f x %.2f mm" % (t, w))
+    _log("Slot radii (go / return) : %.2f / %.2f mm" % (P["r_go"], P["r_ret"]))
+    _log("End levels (in / out)    : %.2f / %.2f mm  (LEVEL_GAP %.2f)"
+         % (P["r_lin"], P["r_lout"], P["G"]))
+    _log("Branch angle used        : %.1f deg" % P["alpha_used"])
+    if gap > 1e8:
+        _log("Gap to neighbour coils   : > %.1f mm" % (math.hypot(t, w) / 2.0 + c))
+    else:
+        _log("Gap to neighbour coils   : ~%.2f mm" % gap)
+    if P.get("r_bore", 0) > 0:
+        _log("Innermost winding radius : %.2f mm (bore radius %.2f)"
+             % (r_min, P["r_bore"]))
+    _log("End-winding overhang     : %.1f mm beyond each stack face" % g["top"])
+    return loop, secs
+
+
+# =====================================================================
+# Production plan: which coils / groups become which objects
+# =====================================================================
+def group_starts(P):
+    """List of groups; each group = list of start slots of its coils."""
+    Q, q = int(P["Q"]), int(P["q"])
+    step = 2 * q if P["layer"] == "single" else q
+    return [[j * step + k for k in range(q)] for j in range(Q // step)]
+
+
+def group_phase(P, j):
+    if int(P.get("m", 3)) != 3:
+        return None
+    if P["layer"] == "single":
+        return BELT_SEQ[(2 * j) % 6]
+    return BELT_SEQ[j % 6]
+
+
+def production_plan(P):
+    """Returns list of (label, [start slots], phase or None)."""
+    mode = P["production"]
+    groups = group_starts(P)
+    if P["layer"] == "double" and int(P["Q"]) % int(P["q"]):
+        if mode in ("group", "all_groups"):
+            raise ValueError("Double layer: S_Q must be divisible by q to build groups.")
+    if mode == "one":
+        return [("Coil_01", [0], group_phase(P, 0))]
+    if mode == "group":
+        return [("Group_01", groups[0], group_phase(P, 0))]
+    if mode == "all_groups":
+        return [("Group_%02d" % (j + 1), g, group_phase(P, j))
+                for j, g in enumerate(groups)]
+    # all coils, separate
+    out, n = [], 0
+    for j, g in enumerate(groups):
+        for s in g:
+            n += 1
+            out.append(("Coil_%02d" % n, [s], group_phase(P, j)))
+    return out
+
+
+def production_counts(layer, Q, q):
+    if q < 1 or Q < 1:
+        return 0, 0
+    if layer == "single":
+        return Q // 2, (Q // (2 * q) if Q % (2 * q) == 0 else 0)
+    return Q, (Q // q if Q % q == 0 else 0)
+
+
+# =====================================================================
+# FreeCAD objects
+# =====================================================================
+def make_solid(secs):
+    import FreeCAD as App
+    import Part
+    V = lambda p: App.Vector(p[0], p[1], p[2])
+    wires = [Part.makePolygon([V(c) for c in s] + [V(s[0])]) for s in secs]
+    try:
+        return Part.makeLoft(wires, True, True, True)
+    except Exception as err:
+        _warn("Loft failed (%s), building faceted solid instead" % err)
+        faces = []
+        n = len(secs)
+        for i in range(n):
+            s0, s1 = secs[i], secs[(i + 1) % n]
+            for k in range(4):
+                a, b = V(s0[k]), V(s0[(k + 1) % 4])
+                c, e = V(s1[(k + 1) % 4]), V(s1[k])
+                faces.append(Part.Face(Part.makePolygon([a, b, c, a])))
+                faces.append(Part.Face(Part.makePolygon([a, c, e, a])))
+        return Part.Solid(Part.Shell(faces))
+
+
+def create_winding(P):
+    import FreeCAD as App
+    import Part
+
+    loop, secs = build_geometry(P)
+    plan = production_plan(P)
+    base = make_solid(secs)
+    V = lambda p: App.Vector(p[0], p[1], p[2])
+    base_line = Part.makePolygon([V(p) for p in loop] + [V(loop[0])])
+
+    Q = int(P["Q"])
+    slot_deg = 360.0 / Q
+    dz = P["z_start"] + P["L"]            # local stack top z=0 -> z_start + L
+    axis, origin = App.Vector(0, 0, 1), App.Vector(0, 0, 0)
+
+    def placed(shape, slot):
+        s = shape.copy()
+        s.rotate(origin, axis, P["theta0"] + slot * slot_deg)
+        s.translate(App.Vector(0, 0, dz))
+        return s
+
+    doc = App.ActiveDocument or App.newDocument("Winding")
+    folder = doc.addObject("App::DocumentObjectGroup", "Winding")
+    folder.Label = "Winding_%s_layer" % P["layer"]
+    created = []
+    for label, slots, phase in plan:
+        solids = [placed(base, s) for s in slots]
+        obj = doc.addObject("Part::Feature", label)
+        obj.Label = label + ("_%s" % phase.replace("+", "p").replace("-", "n")
+                             if phase and P["production"] in ("all_groups", "all_coils")
+                             else "")
+        obj.Shape = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
+        folder.addObject(obj)
+        created.append((obj, phase))
+        if P["centerline"]:
+            cl = doc.addObject("Part::Feature", label + "_Centerline")
+            lines = [placed(base_line, s) for s in slots]
+            cl.Shape = lines[0] if len(lines) == 1 else Part.makeCompound(lines)
+            folder.addObject(cl)
+    doc.recompute()
+
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        for obj, phase in created:
+            col = (0.30, 0.45, 0.80)
+            if P["color_phase"] and phase:
+                col = PHASE_COLORS[phase[1]]
+            obj.ViewObject.ShapeColor = col
+        Gui.SendMsgToActiveView("ViewFit")
+
+    _log("Created %d object(s), solid valid = %s" % (len(plan), base.isValid()))
+    _log("Stack: z = %.1f .. %.1f mm" % (P["z_start"], P["z_start"] + P["L"]))
+    n_coils, n_groups = production_counts(P["layer"], Q, int(P["q"]))
+    if P["production"] == "one":
+        if P["layer"] == "double" or int(P["q"]) == 1:
+            _log("Polar pattern for the full winding: %d copies, 360 deg, axis Z"
+                 % n_coils)
+        else:
+            _log("Single layer with q > 1: coils are not evenly spaced, so "
+                 "pattern a GROUP instead (%d copies)" % n_groups)
+    elif P["production"] == "group":
+        _log("Polar pattern for the full winding: %d copies, 360 deg, axis Z"
+             % n_groups)
+
+
+# =====================================================================
+# Dialog
+# =====================================================================
+MACHINE_FIELDS = [
+    ("S_Q",    "Number of slots  S_Q",            "int",  36),
+    ("S_p",    "Pole pairs  S_p",                 "int",  2),
+    ("S_Lstk", "Stack length  S_Lstk [mm]",       "f",    100.0),
+    ("S_Dsi",  "Stator inner diameter  S_Dsi",    "f",    150.0),
+    ("SS_H1",  "Slot SS_H1",                      "f",    1.0),
+    ("SS_H2",  "Slot SS_H2",                      "f",    2.0),
+    ("SS_H3",  "Slot SS_H3",                      "f",    18.0),
+    ("SS_B2",  "Slot SS_B2",                      "f",    7.0),
+    ("SS_B3",  "Slot SS_B3",                      "f",    8.0),
+]
+
+
+def _qt():
+    try:
+        from PySide6 import QtWidgets, QtCore
+        return QtWidgets, QtCore
+    except ImportError:
+        pass
+    try:
+        from PySide2 import QtWidgets, QtCore
+        return QtWidgets, QtCore
+    except ImportError:
+        from PySide import QtGui, QtCore
+        return QtGui, QtCore
+
+
+def sheet_value(sheet, alias):
+    v = sheet.get(alias)
+    if hasattr(v, "Value"):
+        return float(v.Value)
+    return float(v)
+
+
+def build_dialog():
+    QW, QtCore = _qt()
+
+    def dspin(val, lo=-1e6, hi=1e6, dec=3, suffix=""):
+        w = QW.QDoubleSpinBox()
+        w.setRange(lo, hi)
+        w.setDecimals(dec)
+        w.setValue(val)
+        if suffix:
+            w.setSuffix(suffix)
+        return w
+
+    def ispin(val, lo=0, hi=100000):
+        w = QW.QSpinBox()
+        w.setRange(lo, hi)
+        w.setValue(val)
+        return w
+
+    def scrolled(widget):
+        area = QW.QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QW.QFrame.NoFrame)
+        area.setWidget(widget)
+        return area
+
+    class LayerTab(QW.QWidget):
+        def __init__(self, layer, owner):
+            QW.QWidget.__init__(self)
+            self.layer, self.owner = layer, owner
+            lay = QW.QVBoxLayout(self)
+            self.radio = QW.QRadioButton(
+                "Use %s layer winding" % ("single" if layer == "single" else "double"))
+            lay.addWidget(self.radio)
+            self.body = QW.QWidget()
+            lay.addWidget(self.body)
+            body = QW.QVBoxLayout(self.body)
+            body.setContentsMargins(0, 0, 0, 0)
+
+            gm = QW.QGroupBox("Machine data (from spreadsheet, editable)")
+            fm = QW.QFormLayout(gm)
+            self.m = {}
+            for key, label, kind, val in MACHINE_FIELDS:
+                w = ispin(val, 0, 100000) if kind == "int" else dspin(val, 0.0, 1e6)
+                self.m[key] = w
+                fm.addRow(label, w)
+                w.valueChanged.connect(self.recalc)
+            body.addWidget(gm)
+
+            gd = QW.QGroupBox("Winding data (auto-calculated, editable)")
+            fd = QW.QFormLayout(gd)
+            self.d = {}
+            if layer == "double":
+                self.d["ins"] = dspin(0.5, 0.0, 100.0)
+                fd.addRow("Insulation between layers [mm]", self.d["ins"])
+                self.d["ins"].valueChanged.connect(self.recalc)
+            self.d["cond_rad"] = dspin(1.0, 0.001, 1e4)
+            self.d["cond_w"] = dspin(1.0, 0.001, 1e4)
+            fd.addRow("COND_RADIAL [mm]", self.d["cond_rad"])
+            fd.addRow("COND_WIDTH [mm]", self.d["cond_w"])
+            if layer == "single":
+                self.d["r_slot"] = dspin(1.0, 0.001, 1e6)
+                fd.addRow("R_SLOT [mm]", self.d["r_slot"])
+            else:
+                self.d["r_inner"] = dspin(1.0, 0.001, 1e6)
+                self.d["r_outer"] = dspin(1.0, 0.001, 1e6)
+                fd.addRow("R_INNER (top layer) [mm]", self.d["r_inner"])
+                fd.addRow("R_OUTER (bottom layer) [mm]", self.d["r_outer"])
+            self.d["q"] = ispin(1, 1, 1000)
+            self.d["pitch"] = ispin(1, 1, 100000)
+            fd.addRow("q (coils per group)", self.d["q"])
+            fd.addRow("Coil pitch [slots]", self.d["pitch"])
+            self.d["q"].valueChanged.connect(owner.update_counts)
+            btn = QW.QPushButton("Recalculate from machine data")
+            btn.clicked.connect(self.recalc)
+            fd.addRow(btn)
+            if layer == "single":
+                txt = ("COND_RADIAL = SS_H3 - SS_B3/4\nCOND_WIDTH = 0.8*SS_B2\n"
+                       "R_SLOT = S_Dsi/2 + SS_H1 + SS_H2 + SS_B3/4 + COND_RADIAL/2")
+            else:
+                txt = ("COND_RADIAL = (SS_H3 - SS_B3/4 - insulation)/2\n"
+                       "COND_WIDTH = 0.8*SS_B2\n"
+                       "R_INNER = S_Dsi/2 + SS_H1 + SS_H2 + SS_B3/4 + COND_RADIAL/2\n"
+                       "R_OUTER = R_INNER + COND_RADIAL + insulation")
+            txt += "\nq = S_Q/(2*S_p*m),  pitch = S_Q/(2*S_p)"
+            note = QW.QLabel(txt)
+            note.setStyleSheet("color: gray;")
+            fd.addRow(note)
+            body.addWidget(gd)
+            body.addStretch(1)
+
+        def machine(self):
+            return {k: float(w.value()) for k, w in self.m.items()}
+
+        def recalc(self, *args):
+            ins = self.d["ins"].value() if "ins" in self.d else 0.0
+            try:
+                v = derive(self.layer, self.machine(), self.owner.m_phases(), ins)
+            except (ZeroDivisionError, ValueError):
+                return
+            for k in ("cond_rad", "cond_w", "r_slot", "r_inner", "r_outer",
+                      "q", "pitch"):
+                if k in self.d and k in v:
+                    self.d[k].blockSignals(True)
+                    self.d[k].setValue(v[k])
+                    self.d[k].blockSignals(False)
+            self.owner.update_counts()
+
+        def set_active(self, on):
+            self.body.setEnabled(on)
+
+    class Dialog(QW.QDialog):
+        def __init__(self):
+            QW.QDialog.__init__(self)
+            self.setWindowTitle("Winding Designer")
+            self.setMinimumSize(440, 380)
+            w, h = 520, 760
+            try:
+                avail = QW.QApplication.primaryScreen().availableGeometry()
+                w = min(w, int(avail.width() * 0.95))
+                h = min(h, int(avail.height() * 0.90))
+            except Exception:
+                pass
+            self.resize(w, h)
+            main = QW.QVBoxLayout(self)
+
+            row = QW.QHBoxLayout()
+            row.addWidget(QW.QLabel("Spreadsheet:"))
+            self.sheet_box = QW.QComboBox()
+            row.addWidget(self.sheet_box, 1)
+            b = QW.QPushButton("Load values")
+            b.clicked.connect(self.load_sheet)
+            row.addWidget(b)
+            main.addLayout(row)
+
+            self.tabs = QW.QTabWidget()
+            main.addWidget(self.tabs, 1)
+            self.geo = {}
+            self.t_single = LayerTab("single", self)
+            self.t_double = LayerTab("double", self)
+            self.tabs.addTab(scrolled(self.t_single), "Single layer")
+            self.tabs.addTab(scrolled(self.t_double), "Double layer")
+            self.tabs.addTab(scrolled(self.make_geo_tab()), "Winding geometry")
+
+            self.bgroup = QW.QButtonGroup(self)
+            self.bgroup.setExclusive(True)
+            self.bgroup.addButton(self.t_single.radio)
+            self.bgroup.addButton(self.t_double.radio)
+            self.t_single.radio.toggled.connect(self.on_layer)
+            self.t_single.radio.setChecked(True)
+            self.on_layer()
+
+            self.logbox = QW.QPlainTextEdit()
+            self.logbox.setReadOnly(True)
+            self.logbox.setMaximumHeight(90)
+            main.addWidget(self.logbox)
+
+            row = QW.QHBoxLayout()
+            row.addStretch(1)
+            bc = QW.QPushButton("Create winding")
+            bc.clicked.connect(self.create)
+            bx = QW.QPushButton("Close")
+            bx.clicked.connect(self.close)
+            row.addWidget(bc)
+            row.addWidget(bx)
+            main.addLayout(row)
+
+            LOG_SINK[:] = [self.append_log]
+            self.fill_sheets()
+            if self.sheet_box.count():
+                self.load_sheet()
+            else:
+                self.t_single.recalc()
+                self.t_double.recalc()
+
+        # ---- geometry tab ----
+        def make_geo_tab(self):
+            w = QW.QWidget()
+            lay = QW.QVBoxLayout(w)
+            g1 = QW.QGroupBox("End winding")
+            f1 = QW.QFormLayout(g1)
+            G = self.geo
+            G["m"] = ispin(3, 1, 12)
+            G["level_gap"] = dspin(0.0, 0.0, 1e4)
+            G["straight_ext"] = dspin(0.0, 0.0, 1e4)
+            G["bend_r"] = dspin(0.0, 0.0, 1e4)
+            G["end_angle"] = dspin(0.0, 0.0, 80.0, 2, " deg")
+            G["clearance"] = dspin(1.0, 0.0, 100.0)
+            f1.addRow("Number of phases m", G["m"])
+            f1.addRow("LEVEL_GAP (0 = COND_RADIAL + CLEARANCE)", G["level_gap"])
+            f1.addRow("STRAIGHT_EXT (0 = auto) [mm]", G["straight_ext"])
+            f1.addRow("BEND_RADIUS (0 = 0.75 x COND_WIDTH)", G["bend_r"])
+            f1.addRow("END_ANGLE (0 = auto)", G["end_angle"])
+            f1.addRow("CLEARANCE [mm]", G["clearance"])
+            note = QW.QLabel("Coil shape: slot -> radial S-bend -> straight helix "
+                             "-> radial U-turn at the coil centre.\n"
+                             "No part of the winding goes inside the bore "
+                             "(S_Dsi/2).")
+            note.setStyleSheet("color: gray;")
+            note.setWordWrap(True)
+            f1.addRow(note)
+            G["m"].valueChanged.connect(self.on_phases)
+            lay.addWidget(g1)
+
+            g2 = QW.QGroupBox("Placement")
+            f2 = QW.QFormLayout(g2)
+            G["z_start"] = dspin(0.0, -1e6, 1e6)
+            G["theta0"] = dspin(0.0, -360.0, 360.0, 3, " deg")
+            f2.addRow("Stack start Z (stack = Z .. Z+S_Lstk)", G["z_start"])
+            f2.addRow("Angle of slot 1 centre", G["theta0"])
+            lay.addWidget(g2)
+
+            g3 = QW.QGroupBox("Production")
+            f3 = QW.QFormLayout(g3)
+            self.prod = QW.QComboBox()
+            for _ in range(4):
+                self.prod.addItem("")
+            f3.addRow("Create", self.prod)
+            G["color_phase"] = QW.QCheckBox("Colour by phase (A red, B yellow, C blue)")
+            G["color_phase"].setChecked(True)
+            G["centerline"] = QW.QCheckBox("Also create centre lines")
+            f3.addRow(G["color_phase"])
+            f3.addRow(G["centerline"])
+            lay.addWidget(g3)
+
+            g4 = QW.QGroupBox("Accuracy")
+            f4 = QW.QFormLayout(g4)
+            G["step"] = dspin(1.5, 0.2, 20.0)
+            G["nose_pts"] = ispin(24, 8, 200)
+            f4.addRow("Sampling STEP [mm]", G["step"])
+            f4.addRow("NOSE_POINTS", G["nose_pts"])
+            lay.addWidget(g4)
+            lay.addStretch(1)
+            return w
+
+        def m_phases(self):
+            return int(self.geo["m"].value()) if "m" in self.geo else 3
+
+        def on_phases(self, *args):
+            self.t_single.recalc()
+            self.t_double.recalc()
+
+        def active(self):
+            return self.t_single if self.t_single.radio.isChecked() else self.t_double
+
+        def on_layer(self, *args):
+            single = self.t_single.radio.isChecked()
+            self.t_single.set_active(single)
+            self.t_double.set_active(not single)
+            self.update_counts()
+
+        def update_counts(self, *args):
+            if not hasattr(self, "prod"):
+                return
+            t = self.active()
+            Q = int(t.m["S_Q"].value())
+            q = int(t.d["q"].value())
+            nc, ng = production_counts(t.layer, Q, q)
+            idx = self.prod.currentIndex()
+            self.prod.setItemText(0, "Only one coil")
+            self.prod.setItemText(1, "One group of q = %d coils" % q)
+            self.prod.setItemText(2, "All coils, separate (%d)" % nc)
+            self.prod.setItemText(3, "All groups, separate (%s)"
+                                  % (ng if ng else "q does not divide S_Q"))
+            self.prod.setCurrentIndex(max(0, idx))
+
+        # ---- spreadsheet ----
+        def fill_sheets(self):
+            self.sheet_box.clear()
+            try:
+                import FreeCAD as App
+                doc = App.ActiveDocument
+            except ImportError:
+                doc = None
+            if doc is None:
+                return
+            for o in doc.findObjects("Spreadsheet::Sheet"):
+                self.sheet_box.addItem(o.Label, o.Name)
+
+        def load_sheet(self):
+            import FreeCAD as App
+            self.fill_sheets() if not self.sheet_box.count() else None
+            name = self.sheet_box.currentData() if self.sheet_box.count() else None
+            if not name or App.ActiveDocument is None:
+                self.append_log("No spreadsheet found in the active document.", True)
+                return
+            sheet = App.ActiveDocument.getObject(name)
+            missing = []
+            for tab in (self.t_single, self.t_double):
+                for key, w in tab.m.items():
+                    try:
+                        v = sheet_value(sheet, key)
+                    except Exception:
+                        missing.append(key)
+                        continue
+                    w.blockSignals(True)
+                    w.setValue(int(round(v)) if isinstance(w, QW.QSpinBox) else v)
+                    w.blockSignals(False)
+                tab.recalc()
+            miss = sorted(set(missing))
+            self.append_log("Loaded values from '%s'%s" % (
+                sheet.Label, (" (missing aliases: %s)" % ", ".join(miss)) if miss else ""),
+                bool(miss))
+
+        # ---- run ----
+        def append_log(self, msg, warn=False):
+            self.logbox.appendPlainText(msg)
+
+        def params(self):
+            t = self.active()
+            G = self.geo
+            d = t.d
+            P = dict(layer=t.layer,
+                     Q=int(t.m["S_Q"].value()), L=float(t.m["S_Lstk"].value()),
+                     q=int(d["q"].value()), pitch=int(d["pitch"].value()),
+                     cond_rad=d["cond_rad"].value(), cond_w=d["cond_w"].value())
+            if t.layer == "single":
+                P["r_go"] = P["r_ret"] = d["r_slot"].value()
+            else:
+                P["r_go"], P["r_ret"] = d["r_inner"].value(), d["r_outer"].value()
+            for k in ("level_gap", "straight_ext", "bend_r", "end_angle",
+                      "clearance", "step", "z_start", "theta0"):
+                P[k] = float(G[k].value())
+            P["m"] = int(G["m"].value())
+            P["r_bore"] = float(t.m["S_Dsi"].value()) / 2.0
+            P["nose_pts"] = int(G["nose_pts"].value())
+            P["color_phase"] = G["color_phase"].isChecked()
+            P["centerline"] = G["centerline"].isChecked()
+            P["production"] = ["one", "group", "all_coils",
+                               "all_groups"][max(0, self.prod.currentIndex())]
+            return P
+
+        def create(self):
+            self.logbox.clear()
+            P = self.params()
+            QW.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                create_winding(P)
+            except Exception as err:
+                QW.QApplication.restoreOverrideCursor()
+                self.append_log("ERROR: %s" % err, True)
+                QW.QMessageBox.warning(self, "Winding Designer", str(err))
+                return
+            QW.QApplication.restoreOverrideCursor()
+
+    return Dialog()
+
+
+# =====================================================================
+try:
+    import FreeCAD as _App
+    _IN_FREECAD = True
+except ImportError:
+    _IN_FREECAD = False
+
+if _IN_FREECAD and _App.GuiUp:
+    _WD_DIALOG = build_dialog()
+    _WD_DIALOG.show()

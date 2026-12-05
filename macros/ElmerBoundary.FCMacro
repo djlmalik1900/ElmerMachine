@@ -1,0 +1,2244 @@
+# -*- coding: utf-8 -*-
+# ElmerBoundary.FCMacro
+#
+# Boundary conditions for Elmer FEM, applied to Curve entities
+# (ElmerEntities macro).
+#
+# Tab "Magnetic"
+#     * Dirichlet      Potential = value  (A = 0 on the outer boundary: the
+#                      variable of the solver is 'Potential'; the name can
+#                      be changed)
+#     * Mortar         Mortar BC = <partner>, with the projector keywords
+#                      (periodic / antiperiodic / sliding interface)
+#     * Plain          name only (free boundary, or partner of a mortar BC)
+#     "Add pair..." creates a mortar boundary and its partner in one step
+# Tab "Electrostatic"
+#     * Potential, Electric infinity, Electric flux, Capacitance body
+#     * "Calculate Electric Force" can be added to any of them (for the
+#       electric force solver: it marks the electrode)
+# Tab "Code"
+#     * boundary condition lines written directly
+#
+# Numbering: the boundary conditions are numbered in the order of the
+# lists (Magnetic, then Electrostatic, then Code). 'Mortar BC = Integer N'
+# uses these numbers, so the partner is always the right one. Use Up /
+# Down to change the order.
+#
+# Output (<project>/boundaries/):
+#     boundaries.sif    complete 'Boundary Condition N' blocks, with
+#                       Target Boundaries taken from mesh.names
+#     <name>.sif        the property lines of every boundary condition
+#     boundaries.json   everything, for the sif writer
+
+import json
+import os
+import re
+from types import SimpleNamespace
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerBoundaryConditions"
+DATA_OBJECT = "ElmerBoundaries"
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+KINDS = ["magnetic", "electrostatic", "code"]
+
+KIND_TITLES = {
+    "magnetic": "Magnetic",
+    "electrostatic": "Electrostatic",
+    "code": "Code",
+}
+
+DEFAULT_TYPE = {
+    "magnetic": "dirichlet",
+    "electrostatic": "potential",
+    "code": "code",
+}
+
+TYPES = {
+    "magnetic": [
+        ("dirichlet", "Dirichlet:  A = value  (A = 0)"),
+        ("dirichlet3d", "Dirichlet 3D:  A {e} = value  (+ Jfix)  "
+                        "[WhitneyAV: far field, symmetry planes]"),
+        ("mortar", "Mortar:  periodic / antiperiodic / sliding interface"),
+        ("mortar_level", "Mortar, 3D extruded:  level projector "
+                         "(layers at constant z)"),
+        ("plain", "Plain:  name only (free boundary or mortar partner)"),
+    ],
+    "electrostatic": [
+        ("potential", "Potential = value"),
+        ("infinity", "Electric infinity BC"),
+        ("flux", "Electric flux = value"),
+        ("capacitance", "Capacitance body = number"),
+        ("plain", "Plain:  name only"),
+    ],
+    "code": [
+        ("code", "Lines written as they are"),
+    ],
+}
+
+PROJECTORS = [
+    ("none", "None"),
+    ("radial", "Radial  (periodic)"),
+    ("anti_radial", "Anti radial  (antiperiodic)"),
+    ("rotational", "Rotational  (sliding, periodic)"),
+    ("anti_rotational", "Anti rotational  (sliding, antiperiodic)"),
+]
+
+PROJECTOR_KEYWORD = {
+    "none": None,
+    "radial": "Radial Projector",
+    "anti_radial": "Anti Radial Projector",
+    "rotational": "Rotational Projector",
+    "anti_rotational": "Anti Rotational Projector",
+}
+
+MORTAR_TYPES = ("mortar", "mortar_level")
+
+# every option of a mortar boundary condition and its default
+MORTAR_DEFAULTS = {
+    "partner_kw": "mortar",     # 'mortar' = Mortar BC, 'conforming'
+    "projector": "none",
+    "static": True,
+    "galerkin": True,
+    "periods": 0,               # Rotational Projector Periods (0 = not written)
+    "antisym": False,           # Antisymmetric BC
+    "release": False,           # release A {e}
+    "mjfix": False,             # jfix = 0
+    "level": False,             # Level Projector
+    "generic": False,           # Level Projector Generic
+    "skip": False,              # Projector Skip Nodes
+    "nodes_strong": False,      # Level Projector Nodes Strong
+    "plane_strong": False,      # Level Projector Plane Edges Strong
+    "extruded_strong": False,   # Level Projector Extruded Edges Strong
+    "skew": "",                 # Level Projector Skew Edges Strong: '', True, False
+}
+
+# the base of every preset: nothing ticked
+PRESET_BASE = dict(MORTAR_DEFAULTS, static=False, galerkin=False)
+
+# quick setups: (label, type, options)
+MORTAR_PRESETS = [
+    ("Sliding interface (rotational, periods)", "mortar",
+     {"projector": "rotational", "periods": 2, "level": True,
+      "generic": True, "skip": True}),
+    ("Static periodic, radial (stator side)", "mortar",
+     {"projector": "radial", "static": True, "level": True,
+      "generic": True, "skip": True}),
+    ("Static periodic, radial (rotor side, nodes strong)", "mortar",
+     {"projector": "radial", "static": True, "level": True,
+      "generic": True, "nodes_strong": True}),
+    ("Periodic, conforming BC (anti radial)", "mortar",
+     {"partner_kw": "conforming", "projector": "anti_radial",
+      "level": True}),
+    ("Sliding antiperiodic, Galerkin (rotational, antisymmetric)", "mortar",
+     {"projector": "rotational", "galerkin": True, "antisym": True,
+      "release": True}),
+    ("Static antiperiodic, Galerkin (radial, antisymmetric, jfix)", "mortar",
+     {"projector": "radial", "galerkin": True, "antisym": True,
+      "static": True, "mjfix": True}),
+    ("3D extruded: sliding interface (rotational)", "mortar_level",
+     {"projector": "rotational", "plane_strong": True,
+      "extruded_strong": True, "skew": "False", "skip": True}),
+    ("3D extruded: periodic, rotor (radial, nodes strong)", "mortar_level",
+     {"projector": "radial", "nodes_strong": True, "plane_strong": True,
+      "extruded_strong": True, "skew": "False"}),
+    ("3D extruded: periodic, stator (radial, skip nodes)", "mortar_level",
+     {"projector": "radial", "plane_strong": True,
+      "extruded_strong": True, "skew": "False", "skip": True}),
+]
+
+SECTION_HEADER = (
+    "!#########################################################"
+    "######################\n"
+    "!#######################------ Boundary section -----"
+    "#######################!\n"
+    "!#########################################################"
+    "######################\n\n"
+)
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def fmt(v):
+    t = "%.10g" % v
+    return t if any(c in t for c in ".en") else t + ".0"
+
+
+def is_number(text):
+
+    try:
+        float(text.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def entity_label(e):
+    return clean_name(e.Label)
+
+
+def parse_mesh_names(path):
+    """Returns ({body name: id}, {boundary name: id})."""
+
+    bodies = {}
+    boundaries = {}
+
+    section = None
+
+    with open(path, "r") as f:
+
+        for line in f:
+
+            s = line.strip()
+
+            if s.startswith("!"):
+
+                low = s.lower()
+
+                if "bod" in low:
+                    section = "body"
+                elif "bound" in low:
+                    section = "boundary"
+
+                continue
+
+            m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+
+            if not m:
+                continue
+
+            if section == "body":
+                bodies[m.group(1)] = int(m.group(2))
+            elif section == "boundary":
+                boundaries[m.group(1)] = int(m.group(2))
+
+    return bodies, boundaries
+
+
+# ------------------------------------------------------------
+# DATA MODEL
+# ------------------------------------------------------------
+
+_VARIABLE_CACHE = {"text": None, "name": "A"}
+
+
+def solver_variable():
+    """
+    Name of the potential = Variable of the main solver (ElmerSolver
+    macro), so that the boundary conditions use the same name everywhere
+    (A {e} = ...).
+    """
+
+    try:
+        text = App.ActiveDocument.getObject("ElmerSolverData").SolverData
+    except Exception:
+        return "A"
+
+    if text == _VARIABLE_CACHE["text"]:
+        return _VARIABLE_CACHE["name"]
+
+    name = "A"
+
+    try:
+
+        for s in json.loads(text)["solvers"]:
+
+            if s["id"] != "main":
+                continue
+
+            for o in s["options"]:
+
+                if o["key"].strip().lower() == "variable" and o["on"]:
+
+                    v = o["value"].strip()
+
+                    m = re.search(r'"([^"]*)"', v)
+
+                    t = m.group(1) if m else re.sub(
+                        r"^string\s+", "", v, flags=re.I)
+
+                    t = t.split("[")[0].strip()
+
+                    if t:
+                        name = t
+
+    except Exception:
+        pass
+
+    _VARIABLE_CACHE["text"] = text
+    _VARIABLE_CACHE["name"] = name
+
+    return name
+
+
+def new_bc(kind, name, bc_type=None, uid=0):
+
+    return {
+        "uid": uid,
+        "name": name,
+        "kind": kind,
+        "type": bc_type or DEFAULT_TYPE[kind],
+        "value": "0",           # Dirichlet / potential / flux / body number
+        "var": "",              # '' = the variable of the main solver
+        "force": False,         # electrostatic: Calculate Electric Force
+        "jfix": True,           # magnetic dirichlet3d: also Jfix = 0
+        "partner": "",          # mortar: name of the other boundary
+        "plain_a": False,       # dirichlet3d: also  A = value  (nodal)
+        "projector": "none",
+        "static": True,
+        "galerkin": True,
+        "partner_kw": "mortar",
+        "periods": 0,
+        "antisym": False,
+        "release": False,
+        "mjfix": False,
+        "level": False,
+        "generic": False,
+        "skip": False,
+        "nodes_strong": False,
+        "plane_strong": False,
+        "extruded_strong": False,
+        "skew": "",
+        "extra": "",            # extra lines (code: all the lines)
+        "entities": [],         # Curve entity object names
+    }
+
+
+def empty_data():
+    return {"bcs": [], "next_uid": 1}
+
+
+def add_bc(data, kind, name, bc_type=None):
+
+    bc = new_bc(kind, name, bc_type, data["next_uid"])
+
+    data["next_uid"] += 1
+
+    data["bcs"].append(bc)
+
+    return bc
+
+
+def ordered_bcs(data):
+    """Boundary conditions in numbering order."""
+
+    indexed = list(enumerate(data["bcs"]))
+
+    indexed.sort(key=lambda t: (KINDS.index(t[1]["kind"]), t[0]))
+
+    return [bc for _, bc in indexed]
+
+
+def bc_numbers(data):
+    """{name: number} for all boundary conditions."""
+
+    return {
+        bc["name"]: n for n, bc in enumerate(ordered_bcs(data), start=1)
+    }
+
+
+def value_lines(keyword, value):
+    """'Keyword = Real v' or a MATC expression of tx (time)."""
+
+    v = value.strip() or "0"
+
+    if is_number(v):
+        return ["  %s = Real %s" % (keyword, fmt(float(v)))]
+
+    return [
+        "  %s = Variable time" % keyword,
+        '    Real MATC "%s"' % v.replace('"', ""),
+    ]
+
+
+def bc_lines(bc, numbers):
+    """Property lines of a boundary condition (without Target)."""
+
+    L = ["  Name = %s" % bc["name"]]
+
+    kind = bc["kind"]
+    t = bc["type"]
+
+    if kind == "magnetic":
+
+        if t == "dirichlet":
+
+            L += value_lines(bc.get("var", "").strip() or solver_variable(),
+                             bc["value"])
+
+        elif t == "dirichlet3d":
+
+            # edge element potential (WhitneyAVSolver)
+            var = bc.get("var", "").strip() or solver_variable()
+
+            L += value_lines("%s {e}" % var, bc["value"])
+
+            if bc.get("plain_a"):
+                L += value_lines(var, bc["value"])
+
+            if bc.get("jfix", True):
+                L += value_lines("Jfix", "0")
+
+        elif t in MORTAR_TYPES:
+
+            number = numbers.get(bc["partner"])
+
+            kw = ("Conforming BC" if bc.get("partner_kw") == "conforming"
+                  else "Mortar BC")
+
+            if number is None:
+                L.append("  ! %s: the partner boundary is not set" % kw)
+            else:
+                L.append("  %s = Integer %d" % (kw, number))
+
+            if bc["static"]:
+                L.append("  Mortar BC Static = Logical True")
+
+            keyword = PROJECTOR_KEYWORD.get(bc["projector"])
+
+            if keyword:
+                L.append("  %s = Logical True" % keyword)
+
+            if (bc["projector"] in ("rotational", "anti_rotational")
+                    and int(bc.get("periods") or 0) > 0):
+                L.append("  Rotational Projector Periods = Integer %d"
+                         % int(bc["periods"]))
+
+            if bc["galerkin"]:
+                L.append("  Galerkin Projector = Logical True")
+
+            level = (t == "mortar_level") or bc.get("level")
+
+            if level:
+                L.append("  Level Projector = Logical True")
+
+                for key, word in (
+                        ("generic", "Level Projector Generic"),
+                        ("nodes_strong", "Level Projector Nodes Strong"),
+                        ("plane_strong",
+                         "Level Projector Plane Edges Strong"),
+                        ("extruded_strong",
+                         "Level Projector Extruded Edges Strong")):
+                    if bc.get(key):
+                        L.append("  %s = Logical True" % word)
+
+                if bc.get("skew") in ("True", "False"):
+                    L.append(
+                        "  Level Projector Skew Edges Strong = Logical %s"
+                        % bc["skew"])
+
+            if bc.get("skip"):
+                L.append("  Projector Skip Nodes = Logical True")
+
+            if bc.get("antisym"):
+                L.append("  Antisymmetric BC = Logical True")
+
+            if bc.get("release"):
+                L.append("  release %s {e} = Logical True" % (
+                    bc.get("var", "").strip() or solver_variable()))
+
+            if bc.get("mjfix"):
+                L += value_lines("jfix", "0")
+
+    elif kind == "electrostatic":
+
+        if t == "potential":
+
+            L += value_lines("Potential", bc["value"])
+
+        elif t == "infinity":
+
+            L.append("  Electric Infinity BC = Logical True")
+
+        elif t == "flux":
+
+            L += value_lines("Electric Flux", bc["value"])
+
+        elif t == "capacitance":
+
+            try:
+                n = int(float(bc["value"]))
+            except ValueError:
+                n = 1
+
+            L.append("  Capacitance Body = Integer %d" % n)
+
+        if bc.get("force"):
+            L.append("  Calculate Electric Force = Logical True")
+
+    for line in bc["extra"].splitlines():
+
+        if line.strip():
+            L.append("  " + line.strip() if not line.startswith(" ")
+                     else line.rstrip())
+
+    return "\n".join(L) + "\n"
+
+
+def validate_bcs(data):
+    """Returns a list of error messages."""
+
+    errors = []
+
+    if not data["bcs"]:
+        return ["There is no boundary condition."]
+
+    names = {}
+
+    for bc in data["bcs"]:
+
+        nm = bc["name"]
+
+        if not nm.strip():
+            errors.append("A boundary condition has no name.")
+            continue
+
+        if nm in names:
+            errors.append("Duplicate boundary condition name: " + nm)
+
+        names[nm] = bc
+
+    used = {}
+
+    for bc in data["bcs"]:
+
+        nm = bc["name"]
+
+        if not bc["entities"]:
+            errors.append("'%s' has no entity assigned." % nm)
+
+        for e in bc["entities"]:
+            key = (bc["kind"], e)
+            if key in used and used[key] != nm:
+                errors.append(
+                    "An entity is used by two %s boundary conditions: "
+                    "'%s' and '%s'." % (bc["kind"], used[key], nm)
+                )
+            used[key] = nm
+
+        if bc["kind"] == "magnetic" and bc["type"] in MORTAR_TYPES:
+
+            p = bc["partner"]
+
+            if not p:
+                errors.append("'%s': choose the partner boundary." % nm)
+            elif p == nm:
+                errors.append("'%s' cannot be its own partner." % nm)
+            elif p not in names:
+                errors.append("'%s': partner '%s' does not exist." % (nm, p))
+
+        if bc["kind"] == "electrostatic" and bc["type"] == "capacitance":
+
+            if not is_number(bc["value"]):
+                errors.append(
+                    "'%s': the capacitance body must be a number." % nm
+                )
+
+    return errors
+
+
+def boundaries_text(data, ids_of):
+    """
+    Complete section. ids_of(entity name) -> boundary id (or a label for
+    a preview).
+    """
+
+    numbers = bc_numbers(data)
+
+    out = SECTION_HEADER
+
+    for n, bc in enumerate(ordered_bcs(data), start=1):
+
+        ids = [ids_of(e) for e in bc["entities"]]
+
+        out += "Boundary Condition %d\n" % n
+        out += "  Target Boundaries(%d) = %s\n" % (
+            len(ids), " ".join(str(i) for i in ids)
+        )
+        out += bc_lines(bc, numbers)
+        out += "End\n\n"
+
+    return out
+
+
+# ------------------------------------------------------------
+# DOCUMENT
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Boundary Conditions"
+
+    for name in ("ProjectDir", "MeshNames"):
+        if name not in grp.PropertiesList:
+            grp.addProperty("App::PropertyString", name, "Elmer", "")
+
+    return grp
+
+
+def default_project_dir(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is not None and "ProjectDir" in grp.PropertiesList \
+            and grp.ProjectDir:
+        return grp.ProjectDir
+
+    for other in ("ElmerMaterials", "ElmerMagnets", "ElmerExcitations"):
+
+        g = doc.getObject(other)
+
+        if g is not None and "ProjectDir" in g.PropertiesList \
+                and g.ProjectDir:
+            return g.ProjectDir
+
+    if doc.FileName:
+        return os.path.dirname(doc.FileName)
+
+    return DEFAULT_PROJECTS
+
+
+def load_data(doc):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    data = empty_data()
+
+    if obj is not None and "BoundaryData" in obj.PropertiesList:
+
+        try:
+            loaded = json.loads(obj.BoundaryData)
+
+            if "bcs" in loaded:
+                data = loaded
+        except Exception:
+            pass
+
+    data.setdefault("next_uid", 1)
+
+    # defaults for missing keys
+    for bc in data["bcs"]:
+
+        base = new_bc(bc.get("kind", "magnetic"), bc.get("name", "BC"))
+        base.update(bc)
+
+        # the old default 'Potential' meant 'the variable of the solver'
+        if base.get("var") == "Potential" and base.get("kind") == "magnetic":
+            base["var"] = ""
+
+        bc.clear()
+        bc.update(base)
+
+        if not bc["uid"]:
+            bc["uid"] = data["next_uid"]
+            data["next_uid"] += 1
+
+    return data
+
+
+def save_data(doc, data):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    if obj is None:
+
+        obj = doc.addObject("App::FeaturePython", DATA_OBJECT)
+
+        obj.addProperty(
+            "App::PropertyString", "BoundaryData", "Elmer",
+            "Boundary conditions (JSON)"
+        )
+
+        obj.Label = "Boundary conditions"
+
+        get_group(doc).addObject(obj)
+
+    obj.BoundaryData = json.dumps(data)
+
+
+def get_curve_entities(doc):
+
+    ents = [
+        o for o in doc.Objects
+        if ENTITY_TYPE_PROP in o.PropertiesList
+        and getattr(o, ENTITY_TYPE_PROP) == "Curve"
+    ]
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def write_boundary_files(data, folder, ids_of, labels_of):
+    """
+    boundaries.sif, one .sif per boundary condition, boundaries.json.
+    ids_of(entity name) -> id,  labels_of(entity name) -> label
+    """
+
+    os.makedirs(folder, exist_ok=True)
+
+    numbers = bc_numbers(data)
+
+    with open(os.path.join(folder, "boundaries.sif"), "w") as f:
+        f.write("! Generated by ElmerBoundary.FCMacro\n")
+        f.write(boundaries_text(data, ids_of))
+
+    info = []
+
+    for n, bc in enumerate(ordered_bcs(data), start=1):
+
+        lines = bc_lines(bc, numbers)
+
+        fname = "%s.sif" % clean_name(bc["name"])
+
+        with open(os.path.join(folder, fname), "w") as f:
+            f.write("! Generated by ElmerBoundary.FCMacro\n")
+            f.write(lines)
+
+        info.append({
+            "number": n,
+            "name": bc["name"],
+            "kind": bc["kind"],
+            "type": bc["type"],
+            "partner": bc["partner"],
+            "entities": [labels_of(e) for e in bc["entities"]],
+            "target_boundaries": [ids_of(e) for e in bc["entities"]],
+            "lines": lines,
+            "file": fname,
+        })
+
+    with open(os.path.join(folder, "boundaries.json"), "w") as f:
+        json.dump({"boundary_conditions": info}, f, indent=2)
+
+    return len(info)
+
+
+# ------------------------------------------------------------
+# PAIR DIALOG
+# ------------------------------------------------------------
+
+class PairDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Add a mortar pair")
+        self.setMinimumWidth(480)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        form = QtWidgets.QFormLayout()
+
+        self.preset = QtWidgets.QComboBox()
+
+        for i, (label, _t, _o) in enumerate(MORTAR_PRESETS):
+            self.preset.addItem(label, i)
+
+        self.first = QtWidgets.QLineEdit("StatorRight")
+        self.second = QtWidgets.QLineEdit("StatorLeft")
+
+        form.addRow("Kind of pair:", self.preset)
+        form.addRow("Boundary with the Mortar BC:", self.first)
+        form.addRow("Partner boundary:", self.second)
+
+        lay.addLayout(form)
+
+        hint = QtWidgets.QLabel(
+            "Two boundary conditions are created: the first gets "
+            "'Mortar BC = <number of the partner>' and the projector "
+            "keywords, the partner is plain. Assign the entities "
+            "afterwards."
+        )
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        lay.addWidget(buttons)
+
+    def result(self):
+
+        return {
+            "first": clean_name(self.first.text()),
+            "second": clean_name(self.second.text()),
+            "preset": self.preset.currentData(),
+        }
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+class BoundaryDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Boundary Conditions")
+        self.setMinimumSize(1300, 760)
+
+        self.data = load_data(self.doc())
+
+        self.pages = {}          # kind -> widgets
+        self.loaded = {}         # kind -> uid of the edited BC
+        self.loading = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Boundary Conditions")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        grid = QtWidgets.QGridLayout()
+
+        grid.addWidget(QtWidgets.QLabel("Project folder:"), 0, 0)
+
+        self.project_dir = QtWidgets.QLineEdit(
+            default_project_dir(self.doc())
+        )
+        self.project_dir.editingFinished.connect(self.store_settings)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        grid.addWidget(self.project_dir, 0, 1)
+        grid.addWidget(browse, 0, 2)
+
+        grid.addWidget(QtWidgets.QLabel("mesh.names file:"), 1, 0)
+
+        grp = get_group(self.doc())
+
+        self.mesh_names = QtWidgets.QLineEdit(grp.MeshNames)
+        self.mesh_names.setPlaceholderText(
+            "default: <project>/ElmerMesh/im/mesh.names"
+        )
+        self.mesh_names.editingFinished.connect(self.store_settings)
+
+        mbrowse = QtWidgets.QPushButton("Browse")
+        mbrowse.clicked.connect(self.browse_mesh_names)
+
+        grid.addWidget(self.mesh_names, 1, 1)
+        grid.addWidget(mbrowse, 1, 2)
+
+        grid.setColumnStretch(1, 1)
+
+        layout.addLayout(grid)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        for kind in KINDS:
+            self.tabs.addTab(self.build_page(kind), KIND_TITLES[kind])
+
+        layout.addWidget(self.tabs, 1)
+
+        bottom = QtWidgets.QHBoxLayout()
+
+        prev_b = QtWidgets.QPushButton("Preview boundaries.sif")
+        prev_b.clicked.connect(self.preview_file)
+
+        write_b = QtWidgets.QPushButton("Write boundary conditions")
+        write_b.setMinimumHeight(36)
+        write_b.clicked.connect(self.write_files)
+
+        close_b = QtWidgets.QPushButton("Close")
+        close_b.clicked.connect(self.close)
+
+        bottom.addWidget(prev_b)
+        bottom.addWidget(write_b, 1)
+        bottom.addWidget(close_b)
+
+        layout.addLayout(bottom)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        for kind in KINDS:
+            self.refresh_list(kind)
+            self.update_visibility(kind)    # also when the list is empty
+
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+    # settings
+    # --------------------------------------------------------
+
+    def project_folder(self):
+
+        folder = os.path.expanduser(self.project_dir.text().strip())
+
+        if not folder:
+            raise RuntimeError("Please set the project folder.")
+
+        return folder
+
+    # --------------------------------------------------------
+
+    def mesh_names_path(self):
+
+        text = self.mesh_names.text().strip()
+
+        if text:
+            return os.path.expanduser(text)
+
+        return os.path.join(
+            self.project_folder(), "ElmerMesh", "im", "mesh.names"
+        )
+
+    # --------------------------------------------------------
+
+    def store_settings(self):
+
+        grp = get_group(self.doc())
+
+        grp.ProjectDir = self.project_dir.text().strip()
+        grp.MeshNames = self.mesh_names.text().strip()
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def browse_mesh_names(self):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "mesh.names",
+            self.mesh_names.text() or self.project_dir.text(),
+            "mesh.names (*.names);;All (*)"
+        )
+
+        if path:
+            self.mesh_names.setText(path)
+            self.store_settings()
+
+    # ========================================================
+    # PAGE (one per kind)
+    # ========================================================
+
+    def row(self, label, widget):
+        """Label + widget in a container that can be hidden."""
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        lab = QtWidgets.QLabel(label)
+        lab.setMinimumWidth(170)
+
+        lay.addWidget(lab)
+        lay.addWidget(widget, 1)
+
+        return box
+
+    # --------------------------------------------------------
+
+    def build_page(self, kind):
+
+        p = SimpleNamespace(kind=kind)
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        # ---- left: list --------------------------------------------
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Boundary conditions (number, name):"))
+
+        p.list = QtWidgets.QListWidget()
+        p.list.currentItemChanged.connect(
+            lambda cur, prev, k=kind: self.on_bc_changed(k, cur, prev)
+        )
+        left.addWidget(p.list, 1)
+
+        row1 = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("New", lambda _=False, k=kind: self.bc_new(k)),
+            ("Duplicate", lambda _=False, k=kind: self.bc_duplicate(k)),
+            ("Delete", lambda _=False, k=kind: self.bc_delete(k)),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+
+        left.addLayout(row1)
+
+        row2 = QtWidgets.QHBoxLayout()
+
+        up = QtWidgets.QPushButton("Up")
+        up.clicked.connect(lambda _=False, k=kind: self.bc_move(k, -1))
+
+        down = QtWidgets.QPushButton("Down")
+        down.clicked.connect(lambda _=False, k=kind: self.bc_move(k, 1))
+
+        row2.addWidget(up)
+        row2.addWidget(down)
+
+        if kind == "magnetic":
+            pair = QtWidgets.QPushButton("Add pair...")
+            pair.clicked.connect(self.add_pair)
+            row2.addWidget(pair)
+
+        left.addLayout(row2)
+
+        # ---- right: editor ------------------------------------------
+
+        right = QtWidgets.QVBoxLayout()
+
+        p.name = QtWidgets.QLineEdit()
+        right.addWidget(self.row("Name:", p.name))
+
+        p.type = QtWidgets.QComboBox()
+
+        for key, label in TYPES[kind]:
+            p.type.addItem(label, key)
+
+        p.type_row = self.row("Type:", p.type)
+        right.addWidget(p.type_row)
+
+        p.value = QtWidgets.QLineEdit("0")
+        p.value.setToolTip(
+            "A number, or a MATC expression of tx (time) / variables of "
+            "the sif"
+        )
+        p.value_row = self.row("Value:", p.value)
+        right.addWidget(p.value_row)
+
+        p.var = QtWidgets.QLineEdit("")
+        p.var.setPlaceholderText(
+            "automatic: the Variable of the main solver")
+        p.var.setToolTip(
+            "Empty = the name of the potential of the main solver "
+            "(ElmerSolver macro: A), so that it is the "
+            "same everywhere. Type a name only to override it."
+        )
+        p.var_row = self.row("Variable:", p.var)
+        right.addWidget(p.var_row)
+
+        p.force = QtWidgets.QCheckBox(
+            "Calculate Electric Force  (electrode of the electric force "
+            "solver)"
+        )
+        right.addWidget(p.force)
+
+        p.jfix = QtWidgets.QCheckBox(
+            "Jfix = 0  (tick for the far field / Dirichlet faces; untick "
+            "for symmetry planes)"
+        )
+        p.jfix.setChecked(True)
+        p.jfix.setToolTip(
+            "Fixes the source projection field Jfix on this boundary "
+            "(the 'Fix Input Current Density' of the WhitneyAV solver)."
+        )
+        right.addWidget(p.jfix)
+
+        # ---- mortar options ---------------------------------------
+
+        p.plain_a = QtWidgets.QCheckBox(
+            "Also write  A = value  (nodal potential, in addition to "
+            "A {e})"
+        )
+        p.plain_a.setToolTip(
+            "Adds the line  <variable> = Real <value>  after the edge "
+            "element line  <variable> {e} = Real <value>."
+        )
+        right.addWidget(p.plain_a)
+
+        p.mortar_box = QtWidgets.QGroupBox("Mortar options")
+        mlay = QtWidgets.QVBoxLayout(p.mortar_box)
+
+        p.preset = QtWidgets.QComboBox()
+        p.preset.addItem("-- choose to fill all the options --", -1)
+
+        for i, (label, _t, _o) in enumerate(MORTAR_PRESETS):
+            p.preset.addItem(label, i)
+
+        p.preset.setToolTip(
+            "Fills the options below with a typical setup. You can then "
+            "change any option."
+        )
+        p.preset.activated.connect(
+            lambda _i, k=kind: self.apply_preset(k)
+        )
+        mlay.addWidget(self.row("Quick setup:", p.preset))
+
+        p.partner = QtWidgets.QComboBox()
+        p.partner_row = self.row("Partner boundary:", p.partner)
+        mlay.addWidget(p.partner_row)
+
+        p.partner_kw = QtWidgets.QComboBox()
+        p.partner_kw.addItem("Mortar BC = <partner>", "mortar")
+        p.partner_kw.addItem("Conforming BC = <partner>", "conforming")
+        mlay.addWidget(self.row("Link keyword:", p.partner_kw))
+
+        p.projector = QtWidgets.QComboBox()
+
+        for key, label in PROJECTORS:
+            p.projector.addItem(label, key)
+
+        mlay.addWidget(self.row("Projector:", p.projector))
+
+        p.periods = QtWidgets.QSpinBox()
+        p.periods.setRange(0, 999)
+        p.periods.setSpecialValueText("not written")
+        p.periods.setToolTip(
+            "Rotational Projector Periods: number of periods of the "
+            "model in the full machine (1, 2, 3 ...). 0 = not written."
+        )
+        p.periods_row = self.row("Projector periods:", p.periods)
+        mlay.addWidget(p.periods_row)
+
+        def check(text, tip=""):
+            c = QtWidgets.QCheckBox(text)
+            if tip:
+                c.setToolTip(tip)
+            return c
+
+        p.static = check("Mortar BC Static  (fixed interface, not sliding)")
+        p.galerkin = check("Galerkin Projector")
+        p.antisym = check("Antisymmetric BC")
+        p.release = check("release A {e}",
+                          "Writes  release <variable> {e} = Logical True")
+        p.mjfix = check("jfix = 0")
+        p.level = check("Level Projector")
+        p.generic = check("Level Projector Generic")
+        p.nodes_strong = check("Level Projector Nodes Strong")
+        p.plane_strong = check("Level Projector Plane Edges Strong")
+        p.extruded_strong = check("Level Projector Extruded Edges Strong")
+        p.skip = check("Projector Skip Nodes  (zero conductivity)")
+
+        p.skew = QtWidgets.QComboBox()
+        p.skew.addItem("not written", "")
+        p.skew.addItem("True", "True")
+        p.skew.addItem("False", "False")
+        p.skew_row = self.row("Skew Edges Strong:", p.skew)
+
+        p.flags_row = QtWidgets.QWidget()
+        flay = QtWidgets.QGridLayout(p.flags_row)
+        flay.setContentsMargins(0, 0, 0, 0)
+
+        # two columns: projector options | level projector options
+        left_col = (p.static, p.galerkin, p.antisym, p.release, p.mjfix)
+        right_col = (p.level, p.generic, p.nodes_strong, p.plane_strong,
+                     p.extruded_strong, p.skew_row, p.skip)
+
+        for r, w in enumerate(left_col):
+            flay.addWidget(w, r, 0)
+
+        for r, w in enumerate(right_col):
+            flay.addWidget(w, r, 1)
+
+        flay.setColumnStretch(0, 1)
+        flay.setColumnStretch(1, 1)
+        flay.setAlignment(QtCore.Qt.AlignTop)
+
+        mlay.addWidget(p.flags_row)
+
+        right.addWidget(p.mortar_box)
+
+        extra_title = (
+            "Boundary condition lines (the Name line is added "
+            "automatically):" if kind == "code"
+            else "Extra lines (optional):"
+        )
+
+        p.extra_label = QtWidgets.QLabel(extra_title)
+        right.addWidget(p.extra_label)
+
+        p.extra = QtWidgets.QPlainTextEdit()
+        p.extra.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        p.extra.setMaximumHeight(150 if kind != "code" else 260)
+
+        right.addWidget(p.extra)
+
+        right.addWidget(QtWidgets.QLabel("Generated lines:"))
+
+        p.preview = QtWidgets.QPlainTextEdit()
+        p.preview.setReadOnly(True)
+        p.preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+        p.preview.setMaximumHeight(120)
+
+        right.addWidget(p.preview)
+
+        # ---- entities -------------------------------------------------
+
+        box = QtWidgets.QGroupBox("Entities (Curve) of this boundary condition")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        frow = QtWidgets.QHBoxLayout()
+
+        p.filter = QtWidgets.QLineEdit()
+        p.filter.setPlaceholderText("Filter (e.g. slot)")
+        p.filter.textChanged.connect(
+            lambda _t, k=kind: self.apply_filter(k)
+        )
+
+        all_b = QtWidgets.QPushButton("Assign all shown")
+        all_b.clicked.connect(lambda _=False, k=kind: self.bulk(k, True))
+
+        none_b = QtWidgets.QPushButton("Unassign all shown")
+        none_b.clicked.connect(lambda _=False, k=kind: self.bulk(k, False))
+
+        frow.addWidget(p.filter, 1)
+        frow.addWidget(all_b)
+        frow.addWidget(none_b)
+
+        blay.addLayout(frow)
+
+        p.entities = QtWidgets.QListWidget()
+        p.entities.itemChanged.connect(
+            lambda item, k=kind: self.on_entity_toggled(k, item)
+        )
+        p.entities.currentItemChanged.connect(
+            lambda cur, prev, k=kind: self.highlight_entity(cur)
+        )
+
+        blay.addWidget(p.entities)
+
+        # third column: the entities
+        entities_col = QtWidgets.QVBoxLayout()
+        entities_col.addWidget(box, 1)
+
+        main.addLayout(left, 2)
+        main.addLayout(right, 4)
+        main.addLayout(entities_col, 3)
+
+        # visibility by kind
+        if kind == "code":
+            p.type_row.setVisible(False)
+            p.value_row.setVisible(False)
+            p.var_row.setVisible(False)
+            p.force.setVisible(False)
+            p.jfix.setVisible(False)
+            p.plain_a.setVisible(False)
+            p.mortar_box.setVisible(False)
+
+        # edits -> preview
+        p.name.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+        p.value.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+        p.var.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+        p.type.currentIndexChanged.connect(
+            lambda _i, k=kind: self.on_edited(k)
+        )
+        p.partner.currentIndexChanged.connect(
+            lambda _i, k=kind: self.on_edited(k)
+        )
+        for w in (p.projector, p.partner_kw, p.skew):
+            w.currentIndexChanged.connect(
+                lambda _i, k=kind: self.on_edited(k)
+            )
+        p.periods.valueChanged.connect(lambda _v, k=kind: self.on_edited(k))
+        for w in (p.plain_a, p.antisym, p.release, p.mjfix, p.level,
+                  p.generic, p.nodes_strong, p.plane_strong,
+                  p.extruded_strong, p.skip):
+            w.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+        p.force.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+        p.jfix.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+        p.static.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+        p.galerkin.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+        p.extra.textChanged.connect(lambda k=kind: self.on_edited(k))
+
+        self.pages[kind] = p
+
+        return page
+
+    # --------------------------------------------------------
+    # list handling
+    # --------------------------------------------------------
+
+    def bcs_of(self, kind):
+        return [b for b in self.data["bcs"] if b["kind"] == kind]
+
+    # --------------------------------------------------------
+
+    def find(self, uid):
+
+        for b in self.data["bcs"]:
+            if b["uid"] == uid:
+                return b
+
+        return None
+
+    # --------------------------------------------------------
+
+    def summary(self, bc):
+
+        t = bc["type"]
+
+        if bc["kind"] == "magnetic":
+
+            if t == "dirichlet":
+                return "%s = %s" % (
+                    bc.get("var", "").strip() or solver_variable(),
+                    bc["value"]
+                )
+
+            if t in MORTAR_TYPES:
+                return "mortar -> %s" % (bc["partner"] or "?")
+
+            return "plain"
+
+        if bc["kind"] == "electrostatic":
+
+            text = {
+                "potential": "V = %s" % bc["value"],
+                "infinity": "infinity",
+                "flux": "flux = %s" % bc["value"],
+                "capacitance": "body %s" % bc["value"],
+                "plain": "plain",
+            }.get(t, t)
+
+            return text + (" + force" if bc.get("force") else "")
+
+        return "code"
+
+    # --------------------------------------------------------
+
+    def refresh_list(self, kind, select=None):
+
+        p = self.pages[kind]
+
+        numbers = bc_numbers(self.data)
+
+        p.list.blockSignals(True)
+        p.list.clear()
+
+        for bc in self.bcs_of(kind):
+
+            item = QtWidgets.QListWidgetItem(
+                "%d   %s   [%s]" % (
+                    numbers[bc["name"]], bc["name"], self.summary(bc)
+                )
+            )
+            item.setData(QtCore.Qt.UserRole, bc["uid"])
+            p.list.addItem(item)
+
+        p.list.blockSignals(False)
+
+        target = select if select is not None else self.loaded.get(kind)
+
+        row = 0
+
+        for i in range(p.list.count()):
+            if p.list.item(i).data(QtCore.Qt.UserRole) == target:
+                row = i
+
+        self.loaded[kind] = None
+
+        if p.list.count():
+            p.list.setCurrentRow(row)
+            self.on_bc_changed(kind, p.list.currentItem(), None)
+        else:
+            self.clear_editor(kind)
+            self.refresh_entities(kind)
+
+    # --------------------------------------------------------
+
+    def refresh_all_lists(self):
+
+        for k in KINDS:
+            self.refresh_list(k)
+
+    # --------------------------------------------------------
+
+    def clear_editor(self, kind):
+
+        p = self.pages[kind]
+
+        self.loading = True
+        p.name.setText("")
+        p.extra.setPlainText("")
+        p.preview.setPlainText("")
+        self.loading = False
+
+    # --------------------------------------------------------
+
+    def on_bc_changed(self, kind, current, previous):
+
+        if self.loaded.get(kind) is not None:
+            self.save_loaded(kind)
+
+        if current is None:
+            self.loaded[kind] = None
+            return
+
+        bc = self.find(current.data(QtCore.Qt.UserRole))
+
+        if bc is None:
+            return
+
+        self.loaded[kind] = bc["uid"]
+
+        self.load_bc(kind, bc)
+
+        self.refresh_entities(kind)
+
+        self.highlight_bc(bc)
+
+    # --------------------------------------------------------
+
+    def refresh_partners(self, kind, current_name):
+        """Partner combo: the other magnetic boundary conditions."""
+
+        p = self.pages[kind]
+
+        p.partner.blockSignals(True)
+        p.partner.clear()
+
+        p.partner.addItem("(choose)", "")
+
+        for b in self.bcs_of("magnetic"):
+            if b["name"] != current_name:
+                p.partner.addItem(b["name"], b["name"])
+
+        p.partner.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def set_mortar_controls(self, p, opts):
+        """Mortar options (dict) -> widgets."""
+
+        for key, default in MORTAR_DEFAULTS.items():
+
+            v = opts.get(key, default)
+            w = getattr(p, key)
+
+            if isinstance(w, QtWidgets.QCheckBox):
+                w.setChecked(bool(v))
+            elif isinstance(w, QtWidgets.QSpinBox):
+                w.setValue(int(v or 0))
+            else:
+                w.setCurrentIndex(max(0, w.findData(v)))
+
+    def get_mortar_controls(self, p):
+        """Widgets -> mortar options (dict)."""
+
+        out = {}
+
+        for key in MORTAR_DEFAULTS:
+
+            w = getattr(p, key)
+
+            if isinstance(w, QtWidgets.QCheckBox):
+                out[key] = w.isChecked()
+            elif isinstance(w, QtWidgets.QSpinBox):
+                out[key] = w.value()
+            else:
+                out[key] = w.currentData()
+
+        return out
+
+    def apply_preset(self, kind):
+        """The quick setup combo: fills all the mortar options."""
+
+        p = self.pages[kind]
+
+        i = p.preset.currentData()
+
+        if i is None or i < 0:
+            return
+
+        _label, ptype, popts = MORTAR_PRESETS[i]
+
+        self.loading = True
+
+        p.type.setCurrentIndex(max(0, p.type.findData(ptype)))
+        self.set_mortar_controls(p, dict(PRESET_BASE, **popts))
+
+        p.preset.setCurrentIndex(0)
+
+        self.loading = False
+
+        self.on_edited(kind)
+
+    def load_bc(self, kind, bc):
+
+        p = self.pages[kind]
+
+        self.loading = True
+
+        p.name.setText(bc["name"])
+
+        if kind != "code":
+
+            p.type.setCurrentIndex(max(0, p.type.findData(bc["type"])))
+            p.value.setText(bc["value"])
+            p.var.setText(bc.get("var") or "")
+            p.force.setChecked(bool(bc.get("force")))
+            p.jfix.setChecked(bool(bc.get("jfix", True)))
+
+            self.refresh_partners(kind, bc["name"])
+
+            p.partner.setCurrentIndex(
+                max(0, p.partner.findData(bc["partner"]))
+            )
+            p.plain_a.setChecked(bool(bc.get("plain_a")))
+            self.set_mortar_controls(p, bc)
+
+        p.extra.setPlainText(bc["extra"])
+
+        self.loading = False
+
+        self.update_visibility(kind)
+        self.update_preview(kind)
+
+    # --------------------------------------------------------
+
+    def read_bc(self, kind):
+        """Editor -> dict (entities and uid kept from the stored one)."""
+
+        p = self.pages[kind]
+
+        stored = self.find(self.loaded.get(kind))
+
+        bc = new_bc(kind, "BC")
+
+        if stored is not None:
+            bc.update(stored)
+
+        bc["name"] = clean_name(p.name.text()) or bc["name"]
+
+        if kind != "code":
+
+            bc["type"] = p.type.currentData()
+            bc["value"] = p.value.text().strip()
+            bc["var"] = p.var.text().strip()
+            bc["force"] = p.force.isChecked()
+            bc["jfix"] = p.jfix.isChecked()
+            bc["partner"] = p.partner.currentData() or ""
+            bc["plain_a"] = p.plain_a.isChecked()
+            bc.update(self.get_mortar_controls(p))
+
+        bc["extra"] = p.extra.toPlainText()
+
+        return bc
+
+    # --------------------------------------------------------
+
+    def update_visibility(self, kind):
+
+        if kind == "code":
+            return
+
+        p = self.pages[kind]
+
+        t = p.type.currentData()
+
+        if kind == "magnetic":
+
+            p.value_row.setVisible(t in ("dirichlet", "dirichlet3d"))
+            p.var_row.setVisible(t in ("dirichlet", "dirichlet3d"))
+            p.force.setVisible(False)
+            p.jfix.setVisible(t == "dirichlet3d")
+            p.plain_a.setVisible(t == "dirichlet3d")
+            p.mortar_box.setVisible(t in MORTAR_TYPES)
+
+            ext = (t == "mortar_level")
+            rot = p.projector.currentData() in (
+                "rotational", "anti_rotational")
+
+            p.periods_row.setVisible(rot)
+            p.level.setVisible(not ext)
+            p.plane_strong.setVisible(ext)
+            p.extruded_strong.setVisible(ext)
+            p.skew_row.setVisible(ext)
+
+        else:
+
+            p.value_row.setVisible(t in ("potential", "flux", "capacitance"))
+            p.var_row.setVisible(False)
+            p.force.setVisible(True)
+            p.jfix.setVisible(False)
+            p.plain_a.setVisible(False)
+            p.mortar_box.setVisible(False)
+
+    # --------------------------------------------------------
+
+    def on_edited(self, kind):
+
+        if self.loading:
+            return
+
+        self.update_visibility(kind)
+        self.update_preview(kind)
+
+    # --------------------------------------------------------
+
+    def update_preview(self, kind):
+
+        if self.loading:
+            return
+
+        bc = self.read_bc(kind)
+
+        numbers = bc_numbers(self.data)
+
+        # the edited name may not be saved yet
+        stored = self.find(self.loaded.get(kind))
+
+        if stored is not None and stored["name"] != bc["name"]:
+            numbers[bc["name"]] = numbers.get(stored["name"], 0)
+
+        self.pages[kind].preview.setPlainText(bc_lines(bc, numbers))
+
+    # --------------------------------------------------------
+
+    def persist(self):
+
+        save_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def save_loaded(self, kind):
+
+        uid = self.loaded.get(kind)
+
+        stored = self.find(uid)
+
+        if stored is None:
+            return
+
+        new = self.read_bc(kind)
+
+        # unique name
+        others = set(b["name"] for b in self.data["bcs"] if b is not stored)
+
+        name = new["name"]
+        n = 2
+
+        while name in others:
+            name = "%s_%d" % (new["name"], n)
+            n += 1
+
+        new["name"] = name
+
+        old_name = stored["name"]
+
+        stored.update(new)
+
+        # partners follow a rename
+        if old_name != name:
+            for b in self.data["bcs"]:
+                if b["partner"] == old_name:
+                    b["partner"] = name
+
+        self.persist()
+
+        self.pages[kind].name.blockSignals(True)
+        self.pages[kind].name.setText(name)
+        self.pages[kind].name.blockSignals(False)
+
+        # list texts (numbers / summaries) of all kinds
+        self.refresh_texts()
+
+    # --------------------------------------------------------
+
+    def refresh_texts(self):
+        """Update the list item texts without changing the selection."""
+
+        numbers = bc_numbers(self.data)
+
+        for kind in KINDS:
+
+            p = self.pages[kind]
+
+            p.list.blockSignals(True)
+
+            for i in range(p.list.count()):
+
+                item = p.list.item(i)
+
+                bc = self.find(item.data(QtCore.Qt.UserRole))
+
+                if bc is not None:
+                    item.setText("%d   %s   [%s]" % (
+                        numbers[bc["name"]], bc["name"], self.summary(bc)
+                    ))
+
+            p.list.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def unique_name(self, base):
+
+        names = set(b["name"] for b in self.data["bcs"])
+
+        name = clean_name(base) or "BC"
+        n = 2
+        root = name
+
+        while name in names:
+            name = "%s_%d" % (root, n)
+            n += 1
+
+        return name
+
+    # --------------------------------------------------------
+
+    def bc_new(self, kind):
+
+        self.save_loaded(kind)
+
+        defaults = {
+            "magnetic": "Boundary",
+            "electrostatic": "Electrode",
+            "code": "BC_code",
+        }
+
+        bc = add_bc(self.data, kind, self.unique_name(defaults[kind]))
+
+        self.persist()
+
+        self.refresh_all_lists()
+
+        self.refresh_list(kind, select=bc["uid"])
+
+    # --------------------------------------------------------
+
+    def bc_duplicate(self, kind):
+
+        uid = self.loaded.get(kind)
+
+        src = self.find(uid)
+
+        if src is None:
+            return
+
+        self.save_loaded(kind)
+
+        bc = add_bc(self.data, kind, self.unique_name(src["name"] + "_copy"))
+
+        for key in ("type", "value", "var", "force", "partner", "jfix",
+                    "plain_a", "extra") + tuple(MORTAR_DEFAULTS):
+            if key in src:
+                bc[key] = src[key]
+
+        # entities are not copied: an entity has one boundary condition
+
+        self.persist()
+
+        self.refresh_all_lists()
+
+        self.refresh_list(kind, select=bc["uid"])
+
+    # --------------------------------------------------------
+
+    def bc_delete(self, kind):
+
+        uid = self.loaded.get(kind)
+
+        bc = self.find(uid)
+
+        if bc is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete", "Delete '%s'?" % bc["name"]
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.loaded[kind] = None
+
+        self.data["bcs"].remove(bc)
+
+        for b in self.data["bcs"]:
+            if b["partner"] == bc["name"]:
+                b["partner"] = ""
+
+        self.persist()
+
+        self.refresh_all_lists()
+
+    # --------------------------------------------------------
+
+    def bc_move(self, kind, step):
+
+        self.save_loaded(kind)
+
+        bc = self.find(self.loaded.get(kind))
+
+        if bc is None:
+            return
+
+        same = [i for i, b in enumerate(self.data["bcs"])
+                if b["kind"] == kind]
+
+        pos = self.data["bcs"].index(bc)
+
+        k = same.index(pos) + step
+
+        if k < 0 or k >= len(same):
+            return
+
+        other = same[k]
+
+        bcs = self.data["bcs"]
+
+        bcs[pos], bcs[other] = bcs[other], bcs[pos]
+
+        self.persist()
+
+        self.refresh_all_lists()
+
+        self.refresh_list(kind, select=bc["uid"])
+
+    # --------------------------------------------------------
+
+    def add_pair(self):
+
+        self.save_loaded("magnetic")
+
+        dlg = PairDialog(self)
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        r = dlg.result()
+
+        if not r["first"] or not r["second"] or r["first"] == r["second"]:
+            QtWidgets.QMessageBox.warning(
+                self, "Add pair", "Give two different names."
+            )
+            return
+
+        taken = set(b["name"] for b in self.data["bcs"])
+
+        for n in (r["first"], r["second"]):
+            if n in taken:
+                QtWidgets.QMessageBox.warning(
+                    self, "Add pair",
+                    "A boundary condition named '%s' already exists." % n
+                )
+                return
+
+        _label, ptype, popts = MORTAR_PRESETS[r["preset"]]
+
+        a = add_bc(self.data, "magnetic", r["first"], ptype)
+        a["partner"] = r["second"]
+        a.update(PRESET_BASE)
+        a.update(popts)
+
+        add_bc(self.data, "magnetic", r["second"], "plain")
+
+        self.persist()
+
+        self.refresh_all_lists()
+
+        self.refresh_list("magnetic", select=a["uid"])
+
+        self.status.setText(
+            "Pair created: %s -> %s. Assign the entities to both."
+            % (r["first"], r["second"])
+        )
+
+    # ========================================================
+    # ENTITIES
+    # ========================================================
+
+    def current_bc(self, kind):
+        return self.find(self.loaded.get(kind))
+
+    # --------------------------------------------------------
+
+    def refresh_entities(self, kind):
+
+        p = self.pages[kind]
+
+        doc = self.doc()
+
+        cur = self.current_bc(kind)
+
+        owner = {}
+
+        for b in self.bcs_of(kind):
+            for e in b["entities"]:
+                owner[e] = b
+
+        p.entities.blockSignals(True)
+        p.entities.clear()
+
+        for e in get_curve_entities(doc):
+
+            text = entity_label(e)
+
+            o = owner.get(e.Name)
+
+            if o is not None and (cur is None or o is not cur):
+                text += "      ->  " + o["name"]
+
+            item = QtWidgets.QListWidgetItem(text)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked
+                if (cur is not None and e.Name in cur["entities"])
+                else QtCore.Qt.Unchecked
+            )
+            item.setData(QtCore.Qt.UserRole, e.Name)
+
+            p.entities.addItem(item)
+
+        p.entities.blockSignals(False)
+
+        if p.entities.count() == 0:
+            p.entities.addItem(
+                "No Curve entities yet: create them with "
+                "ElmerEntities.FCMacro (select edges)."
+            )
+            p.entities.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.apply_filter(kind)
+
+    # --------------------------------------------------------
+
+    def apply_filter(self, kind):
+
+        p = self.pages[kind]
+
+        text = p.filter.text().strip().lower()
+
+        for i in range(p.entities.count()):
+            item = p.entities.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    # --------------------------------------------------------
+
+    def set_entity(self, kind, entity_name, assign):
+
+        cur = self.current_bc(kind)
+
+        if cur is None:
+            return
+
+        for b in self.bcs_of(kind):
+            if entity_name in b["entities"]:
+                b["entities"].remove(entity_name)
+
+        if assign:
+            cur["entities"].append(entity_name)
+
+    # --------------------------------------------------------
+
+    def on_entity_toggled(self, kind, item):
+
+        if self.current_bc(kind) is None:
+            return
+
+        self.set_entity(
+            kind, item.data(QtCore.Qt.UserRole),
+            item.checkState() == QtCore.Qt.Checked
+        )
+
+        self.persist()
+
+    # --------------------------------------------------------
+
+    def bulk(self, kind, assign):
+
+        p = self.pages[kind]
+
+        if self.current_bc(kind) is None:
+            return
+
+        for i in range(p.entities.count()):
+
+            item = p.entities.item(i)
+
+            if item.isHidden():
+                continue
+
+            name = item.data(QtCore.Qt.UserRole)
+
+            if name:
+                self.set_entity(kind, name, assign)
+
+        self.persist()
+
+        self.refresh_entities(kind)
+
+    # --------------------------------------------------------
+
+    def select_edges(self, names):
+
+        try:
+
+            doc = self.doc()
+
+            Gui.Selection.clearSelection()
+
+            for n in names:
+
+                ent = doc.getObject(n)
+
+                link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+                if not link or link[0] is None:
+                    continue
+
+                for s in link[1]:
+                    Gui.Selection.addSelection(
+                        link[0].Document.Name, link[0].Name, s
+                    )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+
+    def highlight_entity(self, item):
+
+        if item is not None and item.data(QtCore.Qt.UserRole):
+            self.select_edges([item.data(QtCore.Qt.UserRole)])
+
+    # --------------------------------------------------------
+
+    def highlight_bc(self, bc):
+
+        if bc["entities"]:
+            self.select_edges(bc["entities"])
+
+    # ========================================================
+    # PREVIEW / WRITE
+    # ========================================================
+
+    def save_all(self):
+
+        for kind in KINDS:
+            self.save_loaded(kind)
+
+    # --------------------------------------------------------
+
+    def boundary_ids(self):
+        """{boundary name: id} from mesh.names."""
+
+        path = self.mesh_names_path()
+
+        if not os.path.isfile(path):
+            raise RuntimeError(
+                "mesh.names not found:\n%s\n\nGenerate the mesh first "
+                "(or set the path in 'mesh.names file')." % path
+            )
+
+        return parse_mesh_names(path)[1]
+
+    # --------------------------------------------------------
+
+    def preview_file(self):
+
+        try:
+
+            self.save_all()
+
+            doc = self.doc()
+
+            try:
+                ids = self.boundary_ids()
+            except Exception:
+                ids = None
+
+            def ids_of(name):
+
+                o = doc.getObject(name)
+
+                label = entity_label(o) if o is not None else name
+
+                if ids is not None and label in ids:
+                    return ids[label]
+
+                return "<%s>" % label
+
+            text = boundaries_text(self.data, ids_of)
+
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("boundaries.sif (preview)")
+            dlg.setMinimumSize(760, 600)
+
+            lay = QtWidgets.QVBoxLayout(dlg)
+
+            edit = QtWidgets.QPlainTextEdit(text)
+            edit.setReadOnly(True)
+            edit.setFont(QtGui.QFontDatabase.systemFont(
+                QtGui.QFontDatabase.FixedFont
+            ))
+
+            lay.addWidget(edit)
+
+            lay.addWidget(QtWidgets.QLabel(
+                "Entities shown as <name> are not in mesh.names yet "
+                "(generate the mesh first)."
+            ))
+
+            dlg.exec()
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Boundary Conditions", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def write_files(self):
+
+        try:
+
+            self.save_all()
+            self.store_settings()
+
+            errors = validate_bcs(self.data)
+
+            if errors:
+                raise RuntimeError("\n".join(errors))
+
+            doc = self.doc()
+
+            ids = self.boundary_ids()
+
+            missing = []
+
+            def ids_of(name):
+
+                o = doc.getObject(name)
+
+                label = entity_label(o) if o is not None else name
+
+                if o is None or label not in ids:
+                    missing.append(label)
+                    return 0
+
+                return ids[label]
+
+            def labels_of(name):
+
+                o = doc.getObject(name)
+
+                return entity_label(o) if o is not None else name
+
+            # check before writing anything
+            for bc in self.data["bcs"]:
+                for e in bc["entities"]:
+                    ids_of(e)
+
+            if missing:
+                raise RuntimeError(
+                    "These entities are not boundaries of the mesh "
+                    "(not in mesh.names):\n"
+                    + ", ".join(sorted(set(missing)))
+                    + "\n\nRegenerate the mesh, or fix the boundary "
+                    "conditions."
+                )
+
+            folder = os.path.join(self.project_folder(), "boundaries")
+
+            count = write_boundary_files(
+                self.data, folder, ids_of, labels_of
+            )
+
+            msg = (
+                "%d boundary condition(s) written to:\n%s\n"
+                "boundaries.sif, one .sif per boundary condition, "
+                "boundaries.json" % (count, folder)
+            )
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Boundary Conditions", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Boundary Conditions", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+            self.save_all()
+            self.store_settings()
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Boundary Conditions",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_boundary_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_boundary_dialog = BoundaryDialog(Gui.getMainWindow())
+    Gui._elmer_boundary_dialog.show()

@@ -1,0 +1,3052 @@
+# -*- coding: utf-8 -*-
+# ElmerMotion.FCMacro
+#
+# Motion of bodies for Elmer FEM (rigid mesh motion).
+#
+# Tab "Rotation"       rotation around an axis
+#     * Constant angular speed [rpm]
+#           Mesh Rotate 3 = Variable time
+#             Real MATC "180/pi*2*pi*<rpm>/60*tx"
+#     * Dynamic (inertia + load torque), solver Kinematics
+#           Mesh Rotate 3 = Variable "Rotor Angle"
+#             Real MATC "180*tx/pi"
+# Tab "Translation"    translation along a direction
+#     * Constant speed [m/s]
+#     * Dynamic (mass + load force), solver KinematicsTranslation
+#       (a new Fortran solver, written by this macro)
+# Tab "Code"           body force lines written directly
+#
+# Every motion is applied to Surface entities (the moving bodies). The
+# bodies also get 'Torque Groups = Integer <group>' and the torque
+# component (like your 'Moment' component) is generated. A body can move
+# without being in the torque group (e.g. the rotor air gap): untick its
+# "Torque group" box.
+#
+# The Fortran solvers (Kinematics, KinematicsTranslation) are compiled
+# automatically with elmerf90 into the project folder (Kinematics.so ...),
+# where ElmerSolver finds them.
+#
+# Output (<project>/motion/):
+#     <name>.sif              Body Force lines of every motion
+#     simulation.sif          keywords for the Simulation section
+#     solvers.sif             solver definitions (numbers: sif writer)
+#     torque_components.sif   torque / force component(s)
+#     Kinematics.F90, KinematicsTranslation.F90, build_solvers.sh
+#     (the compiled Kinematics.so / KinematicsTranslation.so are written
+#      to the project folder)
+#     motion.json             everything, for the sif writer
+
+import json
+import math
+import os
+import re
+import shutil
+import sys
+from types import SimpleNamespace
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerMotion"
+
+# the path of elmerf90 is a user setting (entered once, saved for ever)
+PREFS = App.ParamGet(
+    "User parameter:BaseApp/Preferences/Macros/ElmerMotion"
+)
+DATA_OBJECT = "ElmerMotionData"
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+KINDS = ["rotation", "translation", "code"]
+
+KIND_TITLES = {
+    "rotation": "Rotation",
+    "translation": "Translation",
+    "code": "Code",
+}
+
+MODES = [
+    ("constant", "Constant speed"),
+    ("dynamic", "Dynamic (inertia / mass and load)"),
+]
+
+AXES = [
+    ("x", "X axis  (Mesh Rotate 1)"),
+    ("y", "Y axis  (Mesh Rotate 2)"),
+    ("z", "Z axis  (Mesh Rotate 3)"),
+]
+
+AXIS_NUMBER = {"x": 1, "y": 2, "z": 3}
+
+TORQUE_SOURCES = [
+    ("group", "Torque of the torque group  (res: group <g> torque)"),
+    ("airgap", "Arkkio air gap torque  (res: air gap torque)"),
+    ("custom", "Other result name ..."),
+]
+
+FORCE_SOURCES = [
+    ("component", "Force of the group component  (Moment: "
+                  "res: magnetic force 1, 2, 3)"),
+    ("simulation", "Result of the Simulation section  (<name> 1, 2, 3)"),
+]
+
+KIN_VARIABLE = "Rotor Angle"            # exported by Kinematics.F90
+TRANS_VARIABLE = "Translation"          # exported by KinematicsTranslation.F90
+
+
+# ------------------------------------------------------------
+# SOLVER DEFINITIONS (without the 'Solver N' line)
+# ------------------------------------------------------------
+
+SOLVERS = {
+    "MeshDeform": {
+        "name": "MeshDeform",
+        "equation": "MeshDeform",
+        "lines": [
+            "Exec Solver = Before timestep",
+            "Equation = MeshDeform",
+            'Procedure = "RigidMeshMapper" "RigidMeshMapper"',
+            "Linear System Solver = Direct",
+        ],
+    },
+    "Kinem": {
+        "name": "Kinem",
+        "equation": "Kinem",
+        "lines": [
+            "Exec Solver = after timestep",
+            "Equation = Kinem",
+            'Procedure = "Kinematics" "Kinematics"',
+            "No Matrix = Logical True",
+        ],
+    },
+    "KinemTrans": {
+        "name": "KinemTrans",
+        "equation": "KinemTrans",
+        "lines": [
+            "Exec Solver = after timestep",
+            "Equation = KinemTrans",
+            'Procedure = "KinematicsTranslation" "KinematicsTranslation"',
+            "No Matrix = Logical True",
+        ],
+    },
+}
+
+
+# ------------------------------------------------------------
+# FORTRAN SOLVERS
+# ------------------------------------------------------------
+
+KINEMATICS_F90 = r'''! This solver dedicated for single kinematic equation
+! Jr * dw/dt = Te - Tload
+! This functionality might be included in future to MagnetDynamics.F90 module
+! using "group 1 torque" by default
+!
+! Modification (ElmerMotion.FCMacro): the load torque is read from the
+! Simulation section instead of being fixed in the code:
+!     Load Torque = Real <N m>          (default 0)
+!     Load Torque Start = Real <s>      (default 0): the torque acts from
+!                                       this time on
+! Other keywords of the Simulation section (unchanged):
+!     Jr = Real <kg m2>                 inertia moment of the rotor
+!     Torque scaling factor = Real <k>
+! New keyword (Simulation section):
+!     Torque Name = String "res: air gap torque"
+!                  name of the torque result to use (default
+!                  "res: group 1 torque"). "res: air gap torque" is the
+!                  Arkkio torque of WhitneyAVSolver (give "R Inner" and
+!                  "R Outer" in the body of the air gap).
+
+SUBROUTINE Kinematics_init( Model,Solver,dt,TransientSimulation )
+!------------------------------------------------------------------------------
+  USE DefUtils
+  IMPLICIT NONE
+!------------------------------------------------------------------------------
+  TYPE(Solver_t) :: Solver       !< Linear & nonlinear equation solver options
+  TYPE(Model_t) :: Model         !< All model information (mesh, materials, BCs, etc...)
+  REAL(KIND=dp) :: dt            !< Timestep size for time dependent simulations
+  LOGICAL :: TransientSimulation !< Steady state or transient simulation
+!------------------------------------------------------------------------------
+  TYPE(ValueList_t), POINTER :: Params
+
+  Params => Solver % Values
+
+  ! When we introduce the variables in this way the variables are created
+  ! so that they exist when the proper simulation cycle starts.
+  ! This also keeps the command file cleaner.
+  CALL ListAddString( Params,'Exported Variable 1', '-global Rotor Angle')
+  CALL ListAddString( Params,'Exported Variable 2', '-global Rotor Velo')
+  Solver % Values => Params
+
+!------------------------------------------------------------------------------
+END SUBROUTINE Kinematics_init
+!------------------------------------------------------------------------------
+
+
+
+!------------------------------------------------------------------------------
+SUBROUTINE Kinematics( Model,Solver,dt,TransientSimulation )
+!------------------------------------------------------------------------------
+  USE DefUtils
+  IMPLICIT NONE
+!------------------------------------------------------------------------------
+  TYPE(Solver_t) :: Solver       !< Linear & nonlinear equation solver options
+  TYPE(Model_t) :: Model         !< All model information (mesh, materials, BCs, etc...)
+  REAL(KIND=dp) :: dt            !< Timestep size for time dependent simulations
+  LOGICAL :: TransientSimulation !< Steady state or transient simulation
+!------------------------------------------------------------------------------
+! Local variables
+!------------------------------------------------------------------------------
+  LOGICAL :: Found, First=.TRUE.
+
+  TYPE(Variable_t), POINTER, SAVE :: AngVar, VeloVar
+  TYPE(Variable_t), POINTER :: TimeVar
+  Real(KIND=dp) :: Time
+
+  REAL(KIND=dp):: ang0=0._dp, velo0=0._dp
+  REAL(KIND=dp), TARGET :: torq,imom=0._dp,tscale=1._dp,Tload=0._dp,ang=0._dp,velo=0._dp
+  REAL(KIND=dp) :: LoadT=0._dp, LoadStart=0._dp
+  CHARACTER(LEN=MAX_NAME_LEN), SAVE :: TorqueName = 'res: group 1 torque'
+
+  integer :: i
+!------------------------------------------------------------------------------
+
+  IF (First) THEN
+    First = .FALSE.
+    
+    AngVar => DefaultVariableGet( 'Rotor Angle' )
+    ! Variable should alreadt exist as it was introduced in the _init section.
+    IF(.NOT. ASSOCIATED( AngVar ) ) THEN
+      CALL Fatal('Kinematics','Variable > Rotor Angle < does not exist!')
+    END IF
+    ang = AngVar % Values(1)
+
+    VeloVar => DefaultVariableGet( 'Rotor Velo' )
+    IF(.NOT. ASSOCIATED( VeloVar ) ) THEN
+      CALL Fatal('Kinematics','Variable > Rotor Velo < does not exist!')
+    END IF
+    velo = VeloVar % Values(1)
+
+    ! Read parameters from the SIF's Simulation section
+    imom = GetConstReal( GetSimulation(),'Jr') ! interatial moment of the rotor
+    tscale = GetConstReal( GetSimulation(),'Torque scaling factor') !
+
+    LoadT = GetConstReal( GetSimulation(),'Load Torque', Found)
+    IF (.NOT. Found) LoadT = 0._dp
+
+    LoadStart = GetConstReal( GetSimulation(),'Load Torque Start', Found)
+    IF (.NOT. Found) LoadStart = 0._dp
+
+    TorqueName = GetString( GetSimulation(),'Torque Name', Found)
+    IF (.NOT. Found) TorqueName = 'res: group 1 torque'
+    CALL Info('Kinematics','Using torque: '//TRIM(TorqueName))
+  END IF
+
+  ! Save values from the previous timestep
+  ang0 = AngVar % Values(1)
+  velo0 = VeloVar % Values(1)
+
+  ! Here loading can be changed
+  TimeVar => VariableGet (Solver % Mesh % Variables, 'Time')
+  Time = TimeVar % Values(1)
+  IF (Time >= LoadStart) THEN
+    Tload = LoadT
+  ELSE
+    Tload = 0._dp
+  END IF
+
+  ! Time integration for the angular momentum equation
+  !---------------------------------------------------
+  torq = GetConstReal( GetSimulation(), TRIM(TorqueName), Found)
+  IF (.NOT. Found) THEN
+    CALL Warn('Kinematics','Torque result not found: '//TRIM(TorqueName)//' (using 0)')
+    torq = 0._dp
+  END IF
+  CALL ListAddConstReal(GetSimulation(),'res: torque used (full machine)', Tscale*torq)
+
+  ! Here is the main kinematic equation
+  ! It can be augumented by friction and additional loads as required
+  IF(imom /= 0) THEN
+    velo = velo0 + dt * (Tscale*torq-Tload) / imom
+    ang  = ang0  + dt * velo
+  END IF
+
+  ! Export Kinematics variables for "SaveScalars":
+  ! -----------------------------------------------------
+  CALL ListAddConstReal(GetSimulation(),'res: time', GetTime())
+  CALL ListAddConstReal(GetSimulation(),'res: Angle(rad)', ang)
+  CALL ListAddConstReal(GetSimulation(),'res: Speed(rpm)', velo/(2._dp*pi)*60)
+
+  !update global variables
+  VeloVar % Values(1) = velo
+  AngVar % Values(1) = ang
+!------------------------------------------------------------------------------
+END SUBROUTINE Kinematics
+!------------------------------------------------------------------------------
+'''
+
+
+KINEMATICS_TRANSLATION_F90 = r'''! Dynamic translation of a rigid body along a fixed direction
+!
+!     m * dv/dt = Fscale * F_axis - F_load
+!     dx/dt     = v
+!
+! It follows the rotation solver Kinematics.F90 (single kinematic
+! equation, explicit time integration). Written by ElmerMotion.FCMacro.
+! The force is read from the Component of the force group (the component
+! 'Moment', 'calculate magnetic force = Logical True'): its results
+! 'res: magnetic force 1', '... 2' and '... 3'. The component is found by
+! its NAME, so its number in the sif does not matter.
+!
+! Keywords of the Simulation section:
+!     Mass = Real <kg>                       mass of the moving body
+!     Force scaling factor = Real <k>        (default 1)
+!     Load Force = Real <N>                  force opposing the motion
+!                                            (default 0)
+!     Load Force Start = Real <s>            the load acts from this time
+!                                            on (default 0)
+!     Translation Direction 1 = Real <x>     direction of the motion
+!     Translation Direction 2 = Real <y>     (does not need to be a unit
+!     Translation Direction 3 = Real <z>      vector)
+!     Force Source = String "component"      (default) the force of a
+!                                            Component
+!     Force Component Name = String "Moment" name of that Component
+!     Force Source = String "simulation"     the force components are read
+!     Force Name = String "res: group 1 force"  from the Simulation section
+!                                            as <Force Name> 1, 2 and 3
+!
+! Exported global variables: 'Translation' [m] and 'Translation Velo'
+! [m/s]. The results 'res: Position(m)', 'res: Speed(m/s)' and
+! 'res: Axial force(N)' can be saved with SaveScalars.
+
+SUBROUTINE KinematicsTranslation_init( Model,Solver,dt,TransientSimulation )
+!------------------------------------------------------------------------------
+  USE DefUtils
+  IMPLICIT NONE
+!------------------------------------------------------------------------------
+  TYPE(Solver_t) :: Solver       !< Linear & nonlinear equation solver options
+  TYPE(Model_t) :: Model         !< All model information (mesh, materials, BCs, etc...)
+  REAL(KIND=dp) :: dt            !< Timestep size for time dependent simulations
+  LOGICAL :: TransientSimulation !< Steady state or transient simulation
+!------------------------------------------------------------------------------
+  TYPE(ValueList_t), POINTER :: Params
+
+  Params => Solver % Values
+
+  CALL ListAddString( Params,'Exported Variable 1', '-global Translation')
+  CALL ListAddString( Params,'Exported Variable 2', '-global Translation Velo')
+  Solver % Values => Params
+
+!------------------------------------------------------------------------------
+END SUBROUTINE KinematicsTranslation_init
+!------------------------------------------------------------------------------
+
+
+
+!------------------------------------------------------------------------------
+SUBROUTINE KinematicsTranslation( Model,Solver,dt,TransientSimulation )
+!------------------------------------------------------------------------------
+  USE DefUtils
+  IMPLICIT NONE
+!------------------------------------------------------------------------------
+  TYPE(Solver_t) :: Solver       !< Linear & nonlinear equation solver options
+  TYPE(Model_t) :: Model         !< All model information (mesh, materials, BCs, etc...)
+  REAL(KIND=dp) :: dt            !< Timestep size for time dependent simulations
+  LOGICAL :: TransientSimulation !< Steady state or transient simulation
+!------------------------------------------------------------------------------
+! Local variables
+!------------------------------------------------------------------------------
+  LOGICAL :: Found, First=.TRUE.
+
+  TYPE(Variable_t), POINTER, SAVE :: PosVar, VeloVar
+  TYPE(Variable_t), POINTER :: TimeVar
+  TYPE(ValueList_t), POINTER :: CompParams
+  REAL(KIND=dp) :: Time
+
+  REAL(KIND=dp) :: pos0=0._dp, velo0=0._dp
+  REAL(KIND=dp) :: pos=0._dp, velo=0._dp
+  REAL(KIND=dp) :: mass=0._dp, fscale=1._dp, LoadF=0._dp, LoadStart=0._dp
+  REAL(KIND=dp) :: dirv(3)=0._dp, force(3)=0._dp
+  REAL(KIND=dp) :: nrm, faxis, Fl
+  CHARACTER(LEN=MAX_NAME_LEN) :: ForceName='res: group 1 force'
+  CHARACTER(LEN=MAX_NAME_LEN) :: CompName='Moment', Source='component'
+  CHARACTER(LEN=MAX_NAME_LEN) :: cname
+  INTEGER :: icomp=0
+
+  INTEGER :: i
+!------------------------------------------------------------------------------
+
+  IF (First) THEN
+    First = .FALSE.
+
+    PosVar => DefaultVariableGet( 'Translation' )
+    ! Variable should already exist as it was introduced in the _init section.
+    IF(.NOT. ASSOCIATED( PosVar ) ) THEN
+      CALL Fatal('KinematicsTranslation','Variable > Translation < does not exist!')
+    END IF
+    pos = PosVar % Values(1)
+
+    VeloVar => DefaultVariableGet( 'Translation Velo' )
+    IF(.NOT. ASSOCIATED( VeloVar ) ) THEN
+      CALL Fatal('KinematicsTranslation','Variable > Translation Velo < does not exist!')
+    END IF
+    velo = VeloVar % Values(1)
+
+    ! Read parameters from the SIF's Simulation section
+    mass = GetConstReal( GetSimulation(),'Mass', Found)
+    IF (.NOT. Found .OR. mass <= 0._dp) THEN
+      CALL Fatal('KinematicsTranslation','Simulation keyword > Mass < must be positive')
+    END IF
+
+    fscale = GetConstReal( GetSimulation(),'Force scaling factor', Found)
+    IF (.NOT. Found) fscale = 1._dp
+
+    LoadF = GetConstReal( GetSimulation(),'Load Force', Found)
+    IF (.NOT. Found) LoadF = 0._dp
+
+    LoadStart = GetConstReal( GetSimulation(),'Load Force Start', Found)
+    IF (.NOT. Found) LoadStart = 0._dp
+
+    DO i = 1, 3
+      dirv(i) = GetConstReal( GetSimulation(), &
+          'Translation Direction '//CHAR(ICHAR('0')+i), Found)
+      IF (.NOT. Found) dirv(i) = 0._dp
+    END DO
+    nrm = SQRT( SUM( dirv * dirv ) )
+    IF (nrm < 1.0e-12_dp) THEN
+      CALL Fatal('KinematicsTranslation','Simulation keyword > Translation Direction < is zero')
+    END IF
+    dirv = dirv / nrm
+
+    Source = GetString( GetSimulation(),'Force Source', Found)
+    IF (.NOT. Found) Source = 'component'
+
+    IF (TRIM(Source) == 'component') THEN
+
+      CompName = GetString( GetSimulation(),'Force Component Name', Found)
+      IF (.NOT. Found) CompName = 'Moment'
+
+      ! the Component is found by its name, not by its number
+      icomp = 0
+      DO i = 1, Model % NumberOfComponents
+        IF (.NOT. ASSOCIATED( Model % Components(i) % Values ) ) CYCLE
+        cname = GetString( Model % Components(i) % Values, 'Name', Found)
+        IF (Found) THEN
+          IF (TRIM(cname) == TRIM(CompName)) icomp = i
+        END IF
+      END DO
+
+      IF (icomp == 0) THEN
+        CALL Fatal('KinematicsTranslation','Component not found: '//TRIM(CompName))
+      END IF
+      CALL Info('KinematicsTranslation','Using the force of component: '//TRIM(CompName))
+
+    ELSE
+
+      ForceName = GetString( GetSimulation(),'Force Name', Found)
+      IF (.NOT. Found) ForceName = 'res: group 1 force'
+      CALL Info('KinematicsTranslation','Using the force result: '//TRIM(ForceName))
+
+    END IF
+  END IF
+
+  ! Save values from the previous timestep
+  pos0 = PosVar % Values(1)
+  velo0 = VeloVar % Values(1)
+
+  TimeVar => VariableGet (Solver % Mesh % Variables, 'Time')
+  Time = TimeVar % Values(1)
+
+  IF (Time >= LoadStart) THEN
+    Fl = LoadF
+  ELSE
+    Fl = 0._dp
+  END IF
+
+  ! Force of the moving body
+  force = 0._dp
+
+  IF (TRIM(Source) == 'component') THEN
+
+    CompParams => Model % Components(icomp) % Values
+
+    DO i = 1, 3
+      force(i) = GetConstReal( CompParams, &
+          'res: magnetic force '//CHAR(ICHAR('0')+i), Found)
+      IF (.NOT. Found) force(i) = 0._dp
+    END DO
+
+  ELSE
+
+    DO i = 1, 3
+      force(i) = GetConstReal( GetSimulation(), &
+          TRIM(ForceName)//' '//CHAR(ICHAR('0')+i), Found)
+      IF (.NOT. Found) force(i) = 0._dp
+    END DO
+
+  END IF
+
+  faxis = SUM( force * dirv )
+
+  ! Time integration of the equation of motion
+  velo = velo0 + dt * (fscale*faxis - Fl) / mass
+  pos  = pos0  + dt * velo
+
+  ! Export variables for "SaveScalars":
+  ! -----------------------------------------------------
+  CALL ListAddConstReal(GetSimulation(),'res: time', GetTime())
+  CALL ListAddConstReal(GetSimulation(),'res: Position(m)', pos)
+  CALL ListAddConstReal(GetSimulation(),'res: Speed(m/s)', velo)
+  CALL ListAddConstReal(GetSimulation(),'res: Axial force(N)', faxis)
+
+  !update global variables
+  VeloVar % Values(1) = velo
+  PosVar % Values(1) = pos
+!------------------------------------------------------------------------------
+END SUBROUTINE KinematicsTranslation
+!------------------------------------------------------------------------------
+'''
+
+BUILD_SCRIPT = """#!/bin/sh
+# Compile the Elmer user solvers into the project folder (where ElmerSolver
+# is started and finds them). elmerf90 comes with Elmer.
+cd "$(dirname "$0")/.."
+%s"""
+
+# extension of a compiled user solver: .dll (Windows), .dylib (macOS), .so
+LIB_EXT = (".dll" if os.name == "nt"
+           else ".dylib" if sys.platform == "darwin" else ".so")
+
+BUILD_SCRIPT_BAT = """@echo off
+rem Compile the Elmer user solvers into the project folder (where
+rem ElmerSolver is started and finds them). elmerf90 comes with Elmer.
+cd /d "%%~dp0.."
+%s
+"""
+
+# solver name -> (library name, source file)
+SOLVER_SOURCES = {
+    "Kinem": ("Kinematics", "Kinematics.F90"),
+    "KinemTrans": ("KinematicsTranslation", "KinematicsTranslation.F90"),
+}
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def fmt(v):
+    return "%.10g" % v
+
+
+def entity_label(e):
+    return clean_name(e.Label)
+
+
+def wrap_expr(text):
+    """Parentheses around anything that is not a number or a name."""
+
+    text = text.strip()
+
+    if re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*|[0-9]*\.?[0-9]+(?:[eE][-+]?\d+)?",
+            text):
+        return text
+
+    return "(" + text + ")"
+
+
+def parse_mesh_names(path):
+    """Returns ({body name: id}, {boundary name: id})."""
+
+    bodies = {}
+    boundaries = {}
+
+    section = None
+
+    with open(path, "r") as f:
+
+        for line in f:
+
+            s = line.strip()
+
+            if s.startswith("!"):
+
+                low = s.lower()
+
+                if "bod" in low:
+                    section = "body"
+                elif "bound" in low:
+                    section = "boundary"
+
+                continue
+
+            m = re.match(r"\$\s*(\S+)\s*=\s*(\d+)", s)
+
+            if not m:
+                continue
+
+            if section == "body":
+                bodies[m.group(1)] = int(m.group(2))
+            elif section == "boundary":
+                boundaries[m.group(1)] = int(m.group(2))
+
+    return bodies, boundaries
+
+
+# ------------------------------------------------------------
+# DATA MODEL
+# ------------------------------------------------------------
+
+def new_motion(kind, name, uid=0):
+
+    return {
+        "uid": uid,
+        "name": name,
+        "kind": kind,
+        "mode": "constant",         # constant / dynamic
+        "axis": "z",                # rotation axis
+        "speed": "1500" if kind == "rotation" else "1",
+                                    # rpm (rotation) or m/s (translation),
+                                    # number or expression (f, pp, slip ...)
+        "dir": [1.0, 0.0, 0.0],     # translation direction
+        "inertia": 0.01,            # Jr [kg m2]
+        "mass": 1.0,                # [kg]
+        "scale": 1.0,               # torque / force scaling factor
+        "load": 0.0,                # load torque [N m] / force [N]
+        "load_start": 0.0,          # [s]
+        "torque": True,             # Torque Groups + torque component
+        "group": 1,                 # torque group number
+        "force_name": "",           # translation, source 'simulation'
+        "torque_src": "group",      # rotation: group / airgap / custom
+        "torque_name": "",          # rotation, source 'custom'
+        "force_src": "component",   # translation: component / simulation
+        "comp_name": "",            # '' = Moment / Moment<g>
+        "magnets": True,            # rotation: angle also for the magnets
+        "extra": "",                # code: body force lines
+        "extra2": "",               # code: free sif text
+        "entities": [],             # Surface entity object names
+        "no_torque": [],            # moving entities NOT in the torque group
+    }
+
+
+def empty_data():
+    return {"motions": [], "next_uid": 1, "arkkio": {}}
+
+
+def add_motion(data, kind, name):
+
+    m = new_motion(kind, name, data["next_uid"])
+
+    data["next_uid"] += 1
+
+    data["motions"].append(m)
+
+    return m
+
+
+def unit_dir(m):
+    """Unit vector of the translation direction (or None)."""
+
+    x, y, z = m["dir"]
+
+    n = math.sqrt(x * x + y * y + z * z)
+
+    if n < 1e-12:
+        return None
+
+    return (x / n, y / n, z / n)
+
+
+def force_name(m):
+    return m["force_name"].strip() or "res: group %d force" % m["group"]
+
+
+def torque_result_name(m):
+    """Torque result read by the Kinematics solver."""
+
+    src = m.get("torque_src", "group")
+
+    if src == "airgap":
+        return "res: air gap torque"
+
+    if src == "custom" and m.get("torque_name", "").strip():
+        return m["torque_name"].strip()
+
+    return "res: group %d torque" % m["group"]
+
+
+def component_name(m):
+    """Name of the force / torque component of the group of a motion."""
+
+    return m.get("comp_name", "").strip() or (
+        "Moment" if m["group"] == 1 else "Moment%d" % m["group"])
+
+
+def arkkio_lines(a):
+    """Body lines of an air gap body (Arkkio torque)."""
+
+    return ["R Inner = Real %s" % fmt(a["r_in"]),
+            "R Outer = Real %s" % fmt(a["r_out"])]
+
+
+def is_dynamic(m):
+    return m["kind"] in ("rotation", "translation") and m["mode"] == "dynamic"
+
+
+# ------------------------------------------------------------
+# TEXT GENERATION
+# ------------------------------------------------------------
+
+def signed_factor(c, tail):
+    """'<c>*tail' written without '*1' and with a leading minus."""
+
+    sign = "-" if c < 0 else ""
+
+    a = abs(c)
+
+    if abs(a - 1.0) < 1e-12:
+        return sign + tail
+
+    return "%s%s*%s" % (sign, fmt(a), tail)
+
+
+def motion_body_lines(m):
+    """Body Force lines of a motion."""
+
+    kind = m["kind"]
+
+    L = []
+
+    if kind == "rotation":
+
+        n = AXIS_NUMBER[m["axis"]]
+
+        if m["mode"] == "constant":
+
+            L.append("  ! Rotation %s: constant speed [rpm]" % m["name"])
+            L.append("  Mesh Rotate %d = Variable time" % n)
+            L.append(
+                '    Real MATC "180/pi*2*pi*%s/60*tx"'
+                % wrap_expr(m["speed"] or "0")
+            )
+
+        else:
+
+            L.append("  ! Rotation %s: dynamic (solver Kinematics)" % m["name"])
+            L.append('  Mesh Rotate %d = Variable "%s"' % (n, KIN_VARIABLE))
+            L.append('    Real MATC "180*tx/pi"')
+
+    elif kind == "translation":
+
+        d = unit_dir(m)
+
+        if d is None:
+            return "  ! Translation %s: the direction is zero\n" % m["name"]
+
+        if m["mode"] == "constant":
+
+            L.append("  ! Translation %s: constant speed [m/s]" % m["name"])
+
+            for i, c in enumerate(d, start=1):
+
+                if abs(c) < 1e-12:
+                    continue
+
+                L.append("  Mesh Translate %d = Variable time" % i)
+                L.append(
+                    '    Real MATC "%s"'
+                    % signed_factor(c, wrap_expr(m["speed"] or "0") + "*tx")
+                )
+
+        else:
+
+            L.append(
+                "  ! Translation %s: dynamic (solver KinematicsTranslation)"
+                % m["name"]
+            )
+
+            for i, c in enumerate(d, start=1):
+
+                if abs(c) < 1e-12:
+                    continue
+
+                L.append(
+                    '  Mesh Translate %d = Variable "%s"' % (i, TRANS_VARIABLE)
+                )
+                L.append('    Real MATC "%s"' % signed_factor(c, "tx"))
+
+    else:
+
+        L.append("  ! Motion %s" % m["name"])
+
+        for line in m["extra"].splitlines():
+            if line.strip():
+                L.append("  " + line.rstrip())
+
+    return "\n".join(L) + "\n"
+
+
+def motion_simulation_lines(m):
+    """Keywords of the Simulation section (dynamic motions only)."""
+
+    L = []
+
+    if not is_dynamic(m):
+        return L
+
+    if m["kind"] == "rotation":
+
+        L.append("  ! Rotation %s (solver Kinematics)" % m["name"])
+        L.append("  Jr = Real %s" % fmt(m["inertia"]))
+        L.append("  Torque scaling factor = Real %s" % fmt(m["scale"]))
+        L.append("  Load Torque = Real %s" % fmt(m["load"]))
+        L.append("  Load Torque Start = Real %s" % fmt(m["load_start"]))
+        L.append('  Torque Name = String "%s"' % torque_result_name(m))
+
+    else:
+
+        d = unit_dir(m) or (0.0, 0.0, 0.0)
+
+        L.append("  ! Translation %s (solver KinematicsTranslation)" % m["name"])
+        L.append("  Mass = Real %s" % fmt(m["mass"]))
+        L.append("  Force scaling factor = Real %s" % fmt(m["scale"]))
+        L.append("  Load Force = Real %s" % fmt(m["load"]))
+        L.append("  Load Force Start = Real %s" % fmt(m["load_start"]))
+
+        for i, c in enumerate(d, start=1):
+            L.append("  Translation Direction %d = Real %s" % (i, fmt(c)))
+
+        if m.get("force_src", "component") == "simulation":
+            L.append('  Force Source = String "simulation"')
+            L.append('  Force Name = String "%s"' % force_name(m))
+        else:
+            L.append('  Force Source = String "component"')
+            L.append('  Force Component Name = String "%s"'
+                     % component_name(m))
+
+    return L
+
+
+def motion_solvers(m):
+    """Names of the solvers a motion needs."""
+
+    if m["kind"] == "rotation":
+        return ["MeshDeform"] + (["Kinem"] if m["mode"] == "dynamic" else [])
+
+    if m["kind"] == "translation":
+        return ["MeshDeform"] + (
+            ["KinemTrans"] if m["mode"] == "dynamic" else []
+        )
+
+    return []
+
+
+def all_solvers(data):
+    """Solver definitions needed by all motions (no duplicates)."""
+
+    names = []
+
+    for m in data["motions"]:
+        for s in motion_solvers(m):
+            if s not in names:
+                names.append(s)
+
+    return [SOLVERS[n] for n in names]
+
+
+def solvers_text(solvers):
+
+    out = (
+        "! Solver definitions of the motion. The solver numbers and the\n"
+        "! 'Equation' sections (Active Solvers) are set by the sif writer.\n\n"
+    )
+
+    for s in solvers:
+
+        out += "! Solver %s\n" % s["name"]
+
+        for line in s["lines"]:
+            out += "!   " + line + "\n"
+
+        out += "\n"
+
+    return out
+
+
+def rotor_angle_expression(m):
+    """Rotor angle [rad] as a MATC expression of tx (for the magnets)."""
+
+    return "2*pi*%s/60*tx" % wrap_expr(m["speed"] or "0")
+
+
+def torque_components(data, ids_of):
+    """
+    One passive component per torque group, like the 'Moment' component:
+    [{"name", "group", "entities", "bodies", "lines"}]
+    ids_of(entity name) -> body id (or None if unknown)
+    """
+
+    groups = {}
+
+    for m in data["motions"]:
+
+        if m["kind"] == "code" or not m["torque"]:
+            continue
+
+        groups.setdefault(m["group"], []).extend(
+            e for e in m["entities"] if e not in m.get("no_torque", [])
+        )
+
+    result = []
+
+    for g in sorted(groups):
+
+        ents = groups[g]
+
+        ids = [ids_of(e) for e in ents]
+
+        known = [i for i in ids if i is not None]
+
+        name = "Moment" if g == 1 else "Moment%d" % g
+
+        lines = [
+            '  Name = String "%s"' % name,
+            "  Passive Component = Logical True",
+        ]
+
+        if known:
+            lines.append(
+                "  Master Bodies(%d) = Integer %s"
+                % (len(known), " ".join(str(i) for i in known))
+            )
+        else:
+            lines.append(
+                "  ! Master Bodies: not known yet (mesh.names not found)"
+            )
+
+        lines += [
+            "  calculate magnetic force = Logical True",
+            "  calculate magnetic torque = Logical True",
+        ]
+
+        result.append({
+            "name": name,
+            "group": g,
+            "entities": ents,
+            "bodies": ids,
+            "lines": "\n".join(lines) + "\n",
+        })
+
+    return result
+
+
+# ------------------------------------------------------------
+# VALIDATION
+# ------------------------------------------------------------
+
+def validate_motions(data):
+    """Returns a list of error messages."""
+
+    errors = []
+
+    if not data["motions"]:
+        return ["There is no motion."]
+
+    names = set()
+    used = {}
+
+    for m in data["motions"]:
+
+        nm = m["name"]
+
+        if not nm.strip():
+            errors.append("A motion has no name.")
+            continue
+
+        if nm in names:
+            errors.append("Duplicate motion name: " + nm)
+
+        names.add(nm)
+
+        if not m["entities"]:
+            errors.append("'%s' has no entity assigned." % nm)
+
+        for e in m["entities"]:
+            if e in used and used[e] != nm:
+                errors.append(
+                    "An entity is used by two motions: '%s' and '%s'."
+                    % (used[e], nm)
+                )
+            used[e] = nm
+
+        if m["kind"] == "rotation":
+
+            if m["mode"] == "constant" and not m["speed"].strip():
+                errors.append("'%s': the speed is empty." % nm)
+
+            if m["mode"] == "dynamic" and m["inertia"] <= 0:
+                errors.append("'%s': the inertia moment must be > 0." % nm)
+
+        if m["kind"] == "translation":
+
+            if unit_dir(m) is None:
+                errors.append("'%s': the direction is zero." % nm)
+
+            if m["mode"] == "constant" and not m["speed"].strip():
+                errors.append("'%s': the speed is empty." % nm)
+
+            if m["mode"] == "dynamic" and m["mass"] <= 0:
+                errors.append("'%s': the mass must be > 0." % nm)
+
+        if is_dynamic(m) and m["load_start"] < 0:
+            errors.append("'%s': the load start time must be >= 0." % nm)
+
+        needs_group = is_dynamic(m) and not (
+            m["kind"] == "rotation"
+            and m.get("torque_src", "group") != "group")
+
+        if needs_group and not m["torque"]:
+            errors.append(
+                "'%s': this dynamic motion needs the torque / force "
+                "calculation (tick 'Torque group')." % nm
+            )
+
+        if is_dynamic(m) and m["kind"] == "rotation" \
+                and m.get("torque_src") == "airgap":
+
+            if not any(
+                    v["r_in"] > 0 and v["r_out"] > v["r_in"]
+                    for v in data.get("arkkio", {}).values()):
+                errors.append(
+                    "'%s': the torque of the air gap needs an entity with "
+                    "'Air gap (Arkkio)' ticked and R Outer > R Inner > 0."
+                    % nm
+                )
+
+    for kind, label in (("rotation", "rotation"),
+                        ("translation", "translation")):
+
+        dyn = [m["name"] for m in data["motions"]
+               if m["kind"] == kind and m["mode"] == "dynamic"]
+
+        if len(dyn) > 1:
+            errors.append(
+                "Only one dynamic %s is possible (the solver has one "
+                "global variable): %s" % (label, ", ".join(dyn))
+            )
+
+    for ent, v in data.get("arkkio", {}).items():
+
+        if not (v["r_in"] > 0 and v["r_out"] > v["r_in"]):
+            errors.append(
+                "Air gap (Arkkio) of an entity: R Outer must be larger "
+                "than R Inner, both > 0."
+            )
+
+    return errors
+
+
+# ------------------------------------------------------------
+# DOCUMENT
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Motion"
+
+    for name in ("ProjectDir", "MeshNames", "Elmerf90"):
+        if name not in grp.PropertiesList:
+            grp.addProperty("App::PropertyString", name, "Elmer", "")
+
+    if "AutoCompile" not in grp.PropertiesList:
+        grp.addProperty("App::PropertyBool", "AutoCompile", "Elmer",
+                        "Compile the Fortran solvers when writing")
+        grp.AutoCompile = True
+
+    return grp
+
+
+def default_project_dir(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is not None and "ProjectDir" in grp.PropertiesList \
+            and grp.ProjectDir:
+        return grp.ProjectDir
+
+    for other in ("ElmerBoundaryConditions", "ElmerExcitations",
+                  "ElmerMaterials", "ElmerMagnets"):
+
+        g = doc.getObject(other)
+
+        if g is not None and "ProjectDir" in g.PropertiesList \
+                and g.ProjectDir:
+            return g.ProjectDir
+
+    if doc.FileName:
+        return os.path.dirname(doc.FileName)
+
+    return DEFAULT_PROJECTS
+
+
+def load_data(doc):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    data = empty_data()
+
+    if obj is not None and "MotionData" in obj.PropertiesList:
+
+        try:
+            loaded = json.loads(obj.MotionData)
+
+            if "motions" in loaded:
+                data = loaded
+        except Exception:
+            pass
+
+    data.setdefault("next_uid", 1)
+    data.setdefault("arkkio", {})
+
+    for m in data["motions"]:
+
+        base = new_motion(m.get("kind", "rotation"), m.get("name", "Motion"))
+        base.update(m)
+
+        m.clear()
+        m.update(base)
+
+        if not m["uid"]:
+            m["uid"] = data["next_uid"]
+            data["next_uid"] += 1
+
+    return data
+
+
+def save_data(doc, data):
+
+    obj = doc.getObject(DATA_OBJECT)
+
+    if obj is None:
+
+        obj = doc.addObject("App::FeaturePython", DATA_OBJECT)
+
+        obj.addProperty(
+            "App::PropertyString", "MotionData", "Elmer",
+            "Motion definitions (JSON)"
+        )
+
+        obj.Label = "Motion"
+
+        get_group(doc).addObject(obj)
+
+    obj.MotionData = json.dumps(data)
+
+
+def get_surface_entities(doc):
+
+    ents = [
+        o for o in doc.Objects
+        if ENTITY_TYPE_PROP in o.PropertiesList
+        and getattr(o, ENTITY_TYPE_PROP) == "Surface"
+    ]
+
+    ents.sort(key=lambda o: natural_key(o.Label))
+
+    return ents
+
+
+def update_magnets(doc, data):
+    """
+    Give the rotor angle of the first constant rotation to the magnets
+    (group 'ElmerMagnets' of ElmerMagnets.FCMacro). Returns a message.
+    """
+
+    grp = doc.getObject("ElmerMagnets")
+
+    if grp is None or "TimeExpression" not in grp.PropertiesList:
+        return ""
+
+    for m in data["motions"]:
+
+        if m["kind"] == "rotation" and m["magnets"] \
+                and m["mode"] == "constant":
+
+            grp.TimeExpression = rotor_angle_expression(m)
+            grp.KinematicsVariable = KIN_VARIABLE
+
+            return (
+                "Rotor angle of the magnets set to: %s"
+                % rotor_angle_expression(m)
+            )
+
+    for m in data["motions"]:
+
+        if m["kind"] == "rotation" and m["magnets"] \
+                and m["mode"] == "dynamic":
+
+            grp.KinematicsVariable = KIN_VARIABLE
+
+            return (
+                "Magnets: rotation by the variable '%s' (Kinematics)."
+                % KIN_VARIABLE
+            )
+
+    return ""
+
+
+# ------------------------------------------------------------
+# FILES
+# ------------------------------------------------------------
+
+def write_motion_files(data, folder, ids_of, labels_of):
+    """Writes all the files of the motion. Returns a list of messages."""
+
+    os.makedirs(folder, exist_ok=True)
+
+    info = []
+    messages = []
+
+    # body forces
+    for m in data["motions"]:
+
+        fname = clean_name(m["name"]) + ".sif"
+
+        with open(os.path.join(folder, fname), "w") as f:
+            f.write("! Generated by ElmerMotion.FCMacro\n")
+            f.write(motion_body_lines(m))
+
+        info.append({
+            "name": m["name"],
+            "kind": m["kind"],
+            "mode": m["mode"] if m["kind"] != "code" else "code",
+            "entities": [labels_of(e) for e in m["entities"]],
+            "torque_group": (
+                m["group"] if (m["kind"] != "code" and m["torque"]) else None
+            ),
+            "torque_entities": [
+                labels_of(e) for e in m["entities"]
+                if m["kind"] != "code" and m["torque"]
+                and e not in m["no_torque"]
+            ],
+            "body_force_file": fname,
+            "body_force_lines": motion_body_lines(m),
+            "simulation_lines": "\n".join(motion_simulation_lines(m)),
+            "solvers": motion_solvers(m),
+        })
+
+    # simulation section
+    sim = []
+
+    for m in data["motions"]:
+
+        lines = motion_simulation_lines(m)
+
+        if lines:
+            sim += lines + [""]
+
+    sim_path = os.path.join(folder, "simulation.sif")
+
+    if sim:
+        with open(sim_path, "w") as f:
+            f.write("! Generated by ElmerMotion.FCMacro\n")
+            f.write("! Keywords of the Simulation section\n")
+            f.write("\n".join(sim) + "\n")
+    elif os.path.isfile(sim_path):
+        os.remove(sim_path)
+
+    # solvers
+    solvers = all_solvers(data)
+
+    solvers_path = os.path.join(folder, "solvers.sif")
+
+    if solvers:
+        with open(solvers_path, "w") as f:
+            f.write("! Generated by ElmerMotion.FCMacro\n")
+            f.write(solvers_text(solvers))
+    elif os.path.isfile(solvers_path):
+        os.remove(solvers_path)
+
+    # torque / force components
+    comps = torque_components(data, ids_of)
+
+    comp_path = os.path.join(folder, "torque_components.sif")
+
+    if comps:
+
+        with open(comp_path, "w") as f:
+
+            f.write("! Generated by ElmerMotion.FCMacro\n")
+            f.write(
+                "! Components: the numbers are set by the sif writer; "
+                "Master Bodies are the ids of mesh.names\n\n"
+            )
+
+            for c in comps:
+                f.write("! Component %s (torque group %d)\n" % (
+                    c["name"], c["group"]))
+                f.write(c["lines"] + "\n")
+
+    elif os.path.isfile(comp_path):
+
+        os.remove(comp_path)
+
+    # free text of the code motions
+    extra = "\n".join(
+        "! %s\n%s" % (m["name"], m["extra2"])
+        for m in data["motions"]
+        if m["kind"] == "code" and m["extra2"].strip()
+    )
+
+    extra_path = os.path.join(folder, "extra.sif")
+
+    if extra:
+        with open(extra_path, "w") as f:
+            f.write("! Generated by ElmerMotion.FCMacro\n")
+            f.write(extra + "\n")
+    elif os.path.isfile(extra_path):
+        os.remove(extra_path)
+
+    # Fortran solvers
+    build = []
+
+    names = [s["name"] for s in solvers]
+
+    if "Kinem" in names:
+
+        with open(os.path.join(folder, "Kinematics.F90"), "w") as f:
+            f.write(KINEMATICS_F90)
+
+        build.append(
+            "elmerf90 %s/Kinematics.F90 -o Kinematics%s"
+            % (os.path.basename(folder), LIB_EXT)
+        )
+
+        messages.append("Kinematics.F90")
+
+    if "KinemTrans" in names:
+
+        with open(os.path.join(folder, "KinematicsTranslation.F90"), "w") as f:
+            f.write(KINEMATICS_TRANSLATION_F90)
+
+        build.append(
+            "elmerf90 %s/KinematicsTranslation.F90 "
+            "-o KinematicsTranslation%s"
+            % (os.path.basename(folder), LIB_EXT)
+        )
+
+        messages.append("KinematicsTranslation.F90")
+
+    windows = os.name == "nt"
+
+    script_name = "build_solvers.bat" if windows else "build_solvers.sh"
+    script_path = os.path.join(folder, script_name)
+
+    if build:
+
+        with open(script_path, "w", newline="") as f:
+
+            if windows:
+                f.write(
+                    (BUILD_SCRIPT_BAT % "\n".join(
+                        l.replace("/", "\\") for l in build
+                    )).replace("\n", "\r\n")
+                )
+            else:
+                f.write(BUILD_SCRIPT % "\n".join(build) + "\n")
+
+        messages.append(script_name)
+
+    elif os.path.isfile(script_path):
+
+        os.remove(script_path)
+
+    # air gap bodies (Arkkio): lines of the Body section
+    body_lines = {}
+
+    for e, a in data.get("arkkio", {}).items():
+        body_lines[labels_of(e)] = arkkio_lines(a)
+
+    # everything for the writer
+    with open(os.path.join(folder, "motion.json"), "w") as f:
+
+        json.dump({
+            "body_lines": body_lines,
+            "motions": info,
+            "solvers": solvers,
+            "equations": [s["equation"] for s in solvers],
+            "torque_components": [
+                {k: v for k, v in c.items() if k != "lines"} for c in comps
+            ],
+            "torque_component_lines": {c["name"]: c["lines"] for c in comps},
+            "rotor_angle_expression": next(
+                (rotor_angle_expression(m) for m in data["motions"]
+                 if m["kind"] == "rotation" and m["mode"] == "constant"),
+                None
+            ),
+        }, f, indent=2)
+
+    return messages
+
+
+# ------------------------------------------------------------
+# COMPILATION OF THE FORTRAN SOLVERS
+# ------------------------------------------------------------
+
+def fix_library_name(project, lib):
+    """elmerf90 may or may not add the extension: the result must be
+    <lib><LIB_EXT> (.dll on Windows, .so on Linux)."""
+
+    target = os.path.join(project, lib + LIB_EXT)
+
+    for wrong in (lib + LIB_EXT + LIB_EXT, lib, lib + ".so", lib + ".dll"):
+
+        path = os.path.join(project, wrong)
+
+        if os.path.isfile(path) and not os.path.isfile(target):
+            os.rename(path, target)
+
+    return os.path.isfile(target)
+
+
+def compile_solvers(project, folder, solver_names, exe):
+    """
+    Compile the Fortran solvers of the motion with elmerf90 into the
+    project folder. Returns (messages, ok).
+    """
+
+    import subprocess
+
+    messages = []
+    ok = True
+
+    for name in solver_names:
+
+        if name not in SOLVER_SOURCES:
+            continue
+
+        lib, source = SOLVER_SOURCES[name]
+
+        rel = os.path.relpath(os.path.join(folder, source), project)
+
+        # 'elmerf90' is 'elmerf90.bat' on Windows: look it up like a shell
+        program = shutil.which(exe) or exe
+
+        try:
+
+            result = subprocess.run(
+                [program, rel, "-o", lib + LIB_EXT],
+                cwd=project,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=300
+            )
+
+        except FileNotFoundError:
+
+            messages.append(
+                "elmerf90 was not found ('%s'): set its path, or run "
+                "motion/build_solvers.sh yourself." % exe
+            )
+
+            return messages, False
+
+        except subprocess.TimeoutExpired:
+
+            messages.append("The compilation of %s took too long." % source)
+
+            ok = False
+
+            continue
+
+        if result.returncode != 0:
+
+            messages.append(
+                "Compilation of %s FAILED:\n%s"
+                % (source, result.stdout.strip()[-1500:])
+            )
+
+            ok = False
+
+            continue
+
+        if fix_library_name(project, lib):
+            messages.append("%s compiled: %s%s (project folder)" % (
+                source, lib, LIB_EXT
+            ))
+        else:
+            messages.append(
+                "%s compiled, but %s%s was not found in the project "
+                "folder." % (source, lib, LIB_EXT)
+            )
+            ok = False
+
+    return messages, ok
+
+
+# ------------------------------------------------------------
+# SMALL WIDGET
+# ------------------------------------------------------------
+
+class SciEdit(QtWidgets.QLineEdit):
+    """Number field that accepts / shows scientific notation."""
+
+    def __init__(self, value=0.0):
+
+        super().__init__()
+
+        v = QtGui.QDoubleValidator()
+        v.setNotation(QtGui.QDoubleValidator.ScientificNotation)
+        v.setLocale(QtCore.QLocale.c())
+
+        self.setValidator(v)
+        self.setValue(value)
+
+    def value(self):
+
+        try:
+            return float(self.text().replace(",", "."))
+        except ValueError:
+            return 0.0
+
+    def setValue(self, v):
+        self.setText("%.8g" % v)
+
+
+# ------------------------------------------------------------
+# MAIN DIALOG
+# ------------------------------------------------------------
+
+class MotionDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Motion")
+        self.setMinimumSize(1400, 780)
+
+        self.data = load_data(self.doc())
+
+        self.pages = {}
+        self.loaded = {}
+        self.loading = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Motion")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        grid = QtWidgets.QGridLayout()
+
+        grid.addWidget(QtWidgets.QLabel("Project folder:"), 0, 0)
+
+        self.project_dir = QtWidgets.QLineEdit(
+            default_project_dir(self.doc())
+        )
+        self.project_dir.editingFinished.connect(self.store_settings)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        grid.addWidget(self.project_dir, 0, 1)
+        grid.addWidget(browse, 0, 2)
+
+        grid.addWidget(QtWidgets.QLabel("mesh.names file:"), 1, 0)
+
+        grp = get_group(self.doc())
+
+        self.mesh_names = QtWidgets.QLineEdit(grp.MeshNames)
+        self.mesh_names.setPlaceholderText(
+            "default: <project>/ElmerMesh/im/mesh.names"
+        )
+        self.mesh_names.editingFinished.connect(self.store_settings)
+
+        mbrowse = QtWidgets.QPushButton("Browse")
+        mbrowse.clicked.connect(self.browse_mesh_names)
+
+        grid.addWidget(self.mesh_names, 1, 1)
+        grid.addWidget(mbrowse, 1, 2)
+
+        grid.addWidget(QtWidgets.QLabel("elmerf90 (compiler):"), 2, 0)
+
+        self.elmerf90 = QtWidgets.QLineEdit(
+            PREFS.GetString("Elmerf90", "") or grp.Elmerf90 or "elmerf90"
+        )
+        self.elmerf90.editingFinished.connect(self.store_settings)
+
+        ebrowse = QtWidgets.QPushButton("Browse")
+        ebrowse.clicked.connect(self.browse_elmerf90)
+
+        grid.addWidget(self.elmerf90, 2, 1)
+        grid.addWidget(ebrowse, 2, 2)
+
+        self.auto_compile = QtWidgets.QCheckBox(
+            "Compile the Fortran solvers when writing (into the project "
+            "folder)"
+        )
+        self.auto_compile.setChecked(bool(grp.AutoCompile))
+        self.auto_compile.stateChanged.connect(self.store_settings)
+
+        grid.addWidget(self.auto_compile, 3, 1)
+
+        grid.setColumnStretch(1, 1)
+
+        layout.addLayout(grid)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        for kind in KINDS:
+            self.tabs.addTab(self.build_page(kind), KIND_TITLES[kind])
+
+        layout.addWidget(self.tabs, 1)
+
+        bottom = QtWidgets.QHBoxLayout()
+
+        write_b = QtWidgets.QPushButton("Write motion files")
+        write_b.setMinimumHeight(36)
+        write_b.clicked.connect(self.write_files)
+
+        close_b = QtWidgets.QPushButton("Close")
+        close_b.clicked.connect(self.close)
+
+        bottom.addWidget(write_b, 1)
+        bottom.addWidget(close_b)
+
+        layout.addLayout(bottom)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        for kind in KINDS:
+            self.refresh_list(kind)
+            self.update_visibility(kind)    # also when there is no motion
+
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+    # settings
+    # --------------------------------------------------------
+
+    def project_folder(self):
+
+        folder = os.path.expanduser(self.project_dir.text().strip())
+
+        if not folder:
+            raise RuntimeError("Please set the project folder.")
+
+        return folder
+
+    # --------------------------------------------------------
+
+    def mesh_names_path(self):
+
+        text = self.mesh_names.text().strip()
+
+        if text:
+            return os.path.expanduser(text)
+
+        return os.path.join(
+            self.project_folder(), "ElmerMesh", "im", "mesh.names"
+        )
+
+    # --------------------------------------------------------
+
+    def store_settings(self):
+
+        grp = get_group(self.doc())
+
+        grp.ProjectDir = self.project_dir.text().strip()
+        grp.MeshNames = self.mesh_names.text().strip()
+        grp.Elmerf90 = self.elmerf90.text().strip()
+        grp.AutoCompile = self.auto_compile.isChecked()
+
+        PREFS.SetString("Elmerf90", self.elmerf90.text().strip())
+
+    # --------------------------------------------------------
+
+    def browse_elmerf90(self):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "elmerf90", self.elmerf90.text()
+            or os.path.expanduser("~")
+        )
+
+        if path:
+            self.elmerf90.setText(path)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_settings()
+
+    # --------------------------------------------------------
+
+    def browse_mesh_names(self):
+
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "mesh.names",
+            self.mesh_names.text() or self.project_dir.text(),
+            "mesh.names (*.names);;All (*)"
+        )
+
+        if path:
+            self.mesh_names.setText(path)
+            self.store_settings()
+
+    # ========================================================
+    # PAGE (one per kind)
+    # ========================================================
+
+    def row(self, label, widget):
+        """Label + widget in a container that can be hidden."""
+
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+        lab = QtWidgets.QLabel(label)
+        lab.setMinimumWidth(210)
+
+        lay.addWidget(lab)
+        lay.addWidget(widget, 1)
+
+        return box
+
+    # --------------------------------------------------------
+
+    def build_page(self, kind):
+
+        p = SimpleNamespace(kind=kind)
+
+        page = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(page)
+
+        # ---- left: list ---------------------------------------------
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Motions:"))
+
+        p.list = QtWidgets.QListWidget()
+        p.list.currentItemChanged.connect(
+            lambda cur, prev, k=kind: self.on_motion_changed(k, cur, prev)
+        )
+        left.addWidget(p.list, 1)
+
+        row1 = QtWidgets.QHBoxLayout()
+
+        for text, slot in (
+            ("New", lambda _=False, k=kind: self.motion_new(k)),
+            ("Duplicate", lambda _=False, k=kind: self.motion_duplicate(k)),
+            ("Delete", lambda _=False, k=kind: self.motion_delete(k)),
+        ):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row1.addWidget(b)
+
+        left.addLayout(row1)
+
+        # ---- right: editor ---------------------------------------------
+
+        right = QtWidgets.QVBoxLayout()
+
+        p.name = QtWidgets.QLineEdit()
+        right.addWidget(self.row("Name:", p.name))
+
+        # mode
+        p.mode = QtWidgets.QComboBox()
+
+        for key, label in MODES:
+            p.mode.addItem(label, key)
+
+        p.mode_row = self.row("Type:", p.mode)
+        right.addWidget(p.mode_row)
+
+        # rotation axis
+        p.axis = QtWidgets.QComboBox()
+
+        for key, label in AXES:
+            p.axis.addItem(label, key)
+
+        p.axis.setCurrentIndex(2)
+
+        p.axis_row = self.row("Rotation axis:", p.axis)
+        right.addWidget(p.axis_row)
+
+        # translation direction
+        p.dx = SciEdit(1.0)
+        p.dy = SciEdit(0.0)
+        p.dz = SciEdit(0.0)
+
+        dir_box = QtWidgets.QWidget()
+        dlay = QtWidgets.QHBoxLayout(dir_box)
+        dlay.setContentsMargins(0, 0, 0, 0)
+
+        for lab, w in (("x", p.dx), ("y", p.dy), ("z", p.dz)):
+            dlay.addWidget(QtWidgets.QLabel(lab))
+            dlay.addWidget(w)
+
+        p.dir_row = self.row("Direction (x, y, z):", dir_box)
+        right.addWidget(p.dir_row)
+
+        # constant speed
+        p.speed = QtWidgets.QLineEdit()
+        p.speed.setToolTip(
+            "A number or a MATC expression: variables of the sif can be "
+            "used, e.g.  60*f/pp*(1-slip)"
+        )
+        p.speed_label = QtWidgets.QLabel("")
+        p.speed_row = QtWidgets.QWidget()
+        slay = QtWidgets.QHBoxLayout(p.speed_row)
+        slay.setContentsMargins(0, 0, 0, 0)
+        p.speed_label.setMinimumWidth(210)
+        slay.addWidget(p.speed_label)
+        slay.addWidget(p.speed, 1)
+        right.addWidget(p.speed_row)
+
+        # dynamic parameters
+        p.inertia = SciEdit(0.01)
+        p.inertia_row = self.row("Inertia moment Jr [kg m2]:", p.inertia)
+        right.addWidget(p.inertia_row)
+
+        p.mass = SciEdit(1.0)
+        p.mass_row = self.row("Mass [kg]:", p.mass)
+        right.addWidget(p.mass_row)
+
+        p.scale = SciEdit(1.0)
+        p.scale_label = QtWidgets.QLabel("")
+        p.scale_row = QtWidgets.QWidget()
+        sclay = QtWidgets.QHBoxLayout(p.scale_row)
+        sclay.setContentsMargins(0, 0, 0, 0)
+        p.scale_label.setMinimumWidth(210)
+        sclay.addWidget(p.scale_label)
+        sclay.addWidget(p.scale, 1)
+        right.addWidget(p.scale_row)
+
+        p.load = SciEdit(0.0)
+        p.load_label = QtWidgets.QLabel("")
+        p.load_row = QtWidgets.QWidget()
+        llay = QtWidgets.QHBoxLayout(p.load_row)
+        llay.setContentsMargins(0, 0, 0, 0)
+        p.load_label.setMinimumWidth(210)
+        llay.addWidget(p.load_label)
+        llay.addWidget(p.load, 1)
+        right.addWidget(p.load_row)
+
+        p.load_start = SciEdit(0.0)
+        p.load_start_row = self.row("Load acts from time [s]:", p.load_start)
+        right.addWidget(p.load_start_row)
+
+        p.torque_src = QtWidgets.QComboBox()
+
+        for key, label in TORQUE_SOURCES:
+            p.torque_src.addItem(label, key)
+
+        p.torque_src.setToolTip(
+            "What the Kinematics solver uses as the torque Te.\n"
+            "Arkkio: give 'R Inner' and 'R Outer' to the air gap entity "
+            "in the list on the right ('Air gap (Arkkio)')."
+        )
+        p.torque_src_row = self.row("Torque used by the solver:",
+                                    p.torque_src)
+        right.addWidget(p.torque_src_row)
+
+        p.torque_name = QtWidgets.QLineEdit()
+        p.torque_name.setPlaceholderText("e.g. res: group 2 torque")
+        p.torque_name_row = self.row("Torque result name:", p.torque_name)
+        right.addWidget(p.torque_name_row)
+
+        p.force_src = QtWidgets.QComboBox()
+
+        for key, label in FORCE_SOURCES:
+            p.force_src.addItem(label, key)
+
+        p.force_src.setToolTip(
+            "Where the translation solver reads the magnetic force. The "
+            "component is found by its name (it is generated from the "
+            "torque group)."
+        )
+        p.force_src_row = self.row("Force used by the solver:",
+                                   p.force_src)
+        right.addWidget(p.force_src_row)
+
+        p.force_name = QtWidgets.QLineEdit()
+        p.force_name.setPlaceholderText("default: res: group <g> force")
+        p.force_name.setToolTip(
+            "Name of the force result in the Simulation section: the "
+            "solver reads '<name> 1', '<name> 2' and '<name> 3'. Check it "
+            "on your Elmer version."
+        )
+        p.force_name_row = self.row("Force result name:", p.force_name)
+        right.addWidget(p.force_name_row)
+
+        # torque group
+        p.torque = QtWidgets.QCheckBox(
+            "Torque group: the bodies get 'Torque Groups' and a torque "
+            "component is generated"
+        )
+        p.torque.setChecked(True)
+        right.addWidget(p.torque)
+
+        p.group = QtWidgets.QSpinBox()
+        p.group.setRange(1, 9)
+        p.group_row = self.row("Torque group number:", p.group)
+        right.addWidget(p.group_row)
+
+        p.magnets = QtWidgets.QCheckBox(
+            "The magnets of the rotor rotate with this angle "
+            "(ElmerMagnets)"
+        )
+        p.magnets.setChecked(True)
+        right.addWidget(p.magnets)
+
+        # code
+        p.extra_label = QtWidgets.QLabel(
+            "Body force lines (written as they are):"
+        )
+        right.addWidget(p.extra_label)
+
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+
+        p.extra = QtWidgets.QPlainTextEdit()
+        p.extra.setFont(mono)
+        p.extra.setMaximumHeight(110)
+        right.addWidget(p.extra)
+
+        p.extra2_label = QtWidgets.QLabel(
+            "Free sif text (solvers, simulation ... written to extra.sif):"
+        )
+        right.addWidget(p.extra2_label)
+
+        p.extra2 = QtWidgets.QPlainTextEdit()
+        p.extra2.setFont(mono)
+        p.extra2.setMaximumHeight(110)
+        right.addWidget(p.extra2)
+
+        # preview
+        right.addWidget(QtWidgets.QLabel(
+            "Generated (Body Force / Simulation / solvers):"
+        ))
+
+        p.preview = QtWidgets.QPlainTextEdit()
+        p.preview.setReadOnly(True)
+        p.preview.setFont(mono)
+        p.preview.setMaximumHeight(150)
+        right.addWidget(p.preview)
+
+        # entities
+        box = QtWidgets.QGroupBox("Moving bodies (Surface entities)")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        frow = QtWidgets.QHBoxLayout()
+
+        p.filter = QtWidgets.QLineEdit()
+        p.filter.setPlaceholderText("Filter (e.g. bar)")
+        p.filter.textChanged.connect(lambda _t, k=kind: self.apply_filter(k))
+
+        all_b = QtWidgets.QPushButton("Assign all shown")
+        all_b.clicked.connect(lambda _=False, k=kind: self.bulk(k, True))
+
+        none_b = QtWidgets.QPushButton("Unassign all shown")
+        none_b.clicked.connect(lambda _=False, k=kind: self.bulk(k, False))
+
+        frow.addWidget(p.filter, 1)
+        frow.addWidget(all_b)
+        frow.addWidget(none_b)
+
+        blay.addLayout(frow)
+
+        p.torque_buttons = QtWidgets.QWidget()
+        trow = QtWidgets.QHBoxLayout(p.torque_buttons)
+        trow.setContentsMargins(0, 0, 0, 0)
+
+        t_on = QtWidgets.QPushButton("Torque group: tick shown")
+        t_on.clicked.connect(lambda _=False, k=kind: self.bulk_torque(k, True))
+
+        t_off = QtWidgets.QPushButton("Torque group: untick shown")
+        t_off.clicked.connect(
+            lambda _=False, k=kind: self.bulk_torque(k, False)
+        )
+
+        trow.addWidget(t_on)
+        trow.addWidget(t_off)
+
+        blay.addWidget(p.torque_buttons)
+
+        p.entities = QtWidgets.QTableWidget(0, 6)
+        p.entities.setHorizontalHeaderLabels(
+            ["Entity", "Moves", "Torque group", "Air gap (Arkkio)",
+             "R Inner [m]", "R Outer [m]"]
+        )
+        p.entities.verticalHeader().setVisible(False)
+        p.entities.horizontalHeader().setSectionResizeMode(
+            0, QtWidgets.QHeaderView.Stretch
+        )
+        p.entities.setColumnWidth(1, 70)
+        p.entities.setColumnWidth(2, 110)
+        p.entities.setColumnWidth(3, 120)
+        p.entities.setColumnWidth(4, 90)
+        p.entities.setColumnWidth(5, 90)
+        p.entities.setToolTip(
+            "Air gap (Arkkio): the entity (the body of the air gap) gets "
+            "'R Inner' and 'R Outer' in its Body section; Elmer then "
+            "calculates 'res: air gap torque'. It does not need to move.\n"
+            "Moves: the entity gets the motion (Mesh Rotate / Translate).\n"
+            "Torque group: the entity is also in the torque group; untick "
+            "it for a moving body that must not count (e.g. the rotor air "
+            "gap)."
+        )
+        p.entities.itemChanged.connect(
+            lambda item, k=kind: self.on_entity_toggled(k, item)
+        )
+        p.entities.currentCellChanged.connect(
+            lambda r, c, pr, pc, k=kind: self.highlight_row(k, r)
+        )
+
+        blay.addWidget(p.entities)
+
+        right.addStretch(1)
+
+        # third column: the entities
+        entities_col = QtWidgets.QVBoxLayout()
+        entities_col.addWidget(box, 1)
+
+        main.addLayout(left, 2)
+        main.addLayout(right, 4)
+        main.addLayout(entities_col, 4)
+
+        # visibility that does not depend on the mode
+        if kind == "rotation":
+            p.dir_row.setVisible(False)
+            p.mass_row.setVisible(False)
+            p.force_name_row.setVisible(False)
+            p.force_src_row.setVisible(False)
+        elif kind == "translation":
+            p.axis_row.setVisible(False)
+            p.inertia_row.setVisible(False)
+            p.magnets.setVisible(False)
+            p.torque_src_row.setVisible(False)
+            p.torque_name_row.setVisible(False)
+        else:
+            for w in (p.mode_row, p.axis_row, p.dir_row, p.speed_row,
+                      p.inertia_row, p.mass_row, p.scale_row, p.load_row,
+                      p.load_start_row, p.force_name_row, p.torque,
+                      p.group_row, p.magnets, p.torque_src_row,
+                      p.torque_name_row, p.force_src_row):
+                w.setVisible(False)
+
+        if kind != "rotation":
+            for c in (3, 4, 5):
+                p.entities.setColumnHidden(c, True)
+
+        if kind == "code":
+            p.entities.setColumnHidden(2, True)
+            p.torque_buttons.setVisible(False)
+
+        if kind != "code":
+            p.extra_label.setVisible(False)
+            p.extra.setVisible(False)
+            p.extra2_label.setVisible(False)
+            p.extra2.setVisible(False)
+
+        # texts depending on the kind
+        if kind == "rotation":
+            p.speed_label.setText("Speed [rpm]:")
+            p.scale_label.setText("Torque scaling factor:")
+            p.load_label.setText("Load torque [N m]:")
+        else:
+            p.speed_label.setText("Speed [m/s]:")
+            p.scale_label.setText("Force scaling factor:")
+            p.load_label.setText("Load force [N]:")
+
+        # edits -> preview
+        for w in (p.name, p.speed, p.force_name, p.torque_name):
+            w.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+
+        for w in (p.inertia, p.mass, p.scale, p.load, p.load_start,
+                  p.dx, p.dy, p.dz):
+            w.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+
+        for w in (p.mode, p.axis, p.torque_src, p.force_src):
+            w.currentIndexChanged.connect(
+                lambda _i, k=kind: self.on_edited(k)
+            )
+
+        p.group.valueChanged.connect(lambda _v, k=kind: self.on_edited(k))
+
+        for w in (p.torque, p.magnets):
+            w.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+
+        p.extra.textChanged.connect(lambda k=kind: self.on_edited(k))
+        p.extra2.textChanged.connect(lambda k=kind: self.on_edited(k))
+
+        self.pages[kind] = p
+
+        return page
+
+    # --------------------------------------------------------
+    # list handling
+    # --------------------------------------------------------
+
+    def motions_of(self, kind):
+        return [m for m in self.data["motions"] if m["kind"] == kind]
+
+    # --------------------------------------------------------
+
+    def find(self, uid):
+
+        for m in self.data["motions"]:
+            if m["uid"] == uid:
+                return m
+
+        return None
+
+    # --------------------------------------------------------
+
+    def summary(self, m):
+
+        if m["kind"] == "code":
+            return "code"
+
+        if m["kind"] == "rotation":
+
+            if m["mode"] == "constant":
+                return "%s rpm" % m["speed"]
+
+            return "dynamic, J=%s" % fmt(m["inertia"])
+
+        if m["mode"] == "constant":
+            return "%s m/s" % m["speed"]
+
+        return "dynamic, m=%s" % fmt(m["mass"])
+
+    # --------------------------------------------------------
+
+    def refresh_list(self, kind, select=None):
+
+        p = self.pages[kind]
+
+        p.list.blockSignals(True)
+        p.list.clear()
+
+        for m in self.motions_of(kind):
+
+            item = QtWidgets.QListWidgetItem(
+                "%s   [%s]" % (m["name"], self.summary(m))
+            )
+            item.setData(QtCore.Qt.UserRole, m["uid"])
+            p.list.addItem(item)
+
+        p.list.blockSignals(False)
+
+        target = select if select is not None else self.loaded.get(kind)
+
+        row = 0
+
+        for i in range(p.list.count()):
+            if p.list.item(i).data(QtCore.Qt.UserRole) == target:
+                row = i
+
+        self.loaded[kind] = None
+
+        if p.list.count():
+            p.list.setCurrentRow(row)
+            self.on_motion_changed(kind, p.list.currentItem(), None)
+        else:
+            self.loading = True
+            p.name.setText("")
+            p.preview.setPlainText("")
+            self.loading = False
+            self.refresh_entities(kind)
+
+    # --------------------------------------------------------
+
+    def refresh_all_lists(self):
+
+        for k in KINDS:
+            self.refresh_list(k)
+
+    # --------------------------------------------------------
+
+    def on_motion_changed(self, kind, current, previous):
+
+        if self.loaded.get(kind) is not None:
+            self.save_loaded(kind)
+
+        if current is None:
+            self.loaded[kind] = None
+            return
+
+        m = self.find(current.data(QtCore.Qt.UserRole))
+
+        if m is None:
+            return
+
+        self.loaded[kind] = m["uid"]
+
+        self.load_motion(kind, m)
+
+        self.refresh_entities(kind)
+
+        if m["entities"]:
+            self.select_entities(m["entities"])
+
+    # --------------------------------------------------------
+
+    def load_motion(self, kind, m):
+
+        p = self.pages[kind]
+
+        self.loading = True
+
+        p.name.setText(m["name"])
+        p.mode.setCurrentIndex(max(0, p.mode.findData(m["mode"])))
+        p.axis.setCurrentIndex(max(0, p.axis.findData(m["axis"])))
+        p.dx.setValue(m["dir"][0])
+        p.dy.setValue(m["dir"][1])
+        p.dz.setValue(m["dir"][2])
+        p.speed.setText(m["speed"])
+        p.inertia.setValue(m["inertia"])
+        p.mass.setValue(m["mass"])
+        p.scale.setValue(m["scale"])
+        p.load.setValue(m["load"])
+        p.load_start.setValue(m["load_start"])
+        p.force_name.setText(m["force_name"])
+        p.torque_src.setCurrentIndex(
+            max(0, p.torque_src.findData(m["torque_src"])))
+        p.torque_name.setText(m["torque_name"])
+        p.force_src.setCurrentIndex(
+            max(0, p.force_src.findData(m["force_src"])))
+        p.torque.setChecked(bool(m["torque"]))
+        p.group.setValue(m["group"])
+        p.magnets.setChecked(bool(m["magnets"]))
+        p.extra.setPlainText(m["extra"])
+        p.extra2.setPlainText(m["extra2"])
+
+        self.loading = False
+
+        self.update_visibility(kind)
+        self.update_preview(kind)
+
+    # --------------------------------------------------------
+
+    def read_motion(self, kind):
+        """Editor -> dict (uid and entities kept from the stored one)."""
+
+        p = self.pages[kind]
+
+        stored = self.find(self.loaded.get(kind))
+
+        m = new_motion(kind, "Motion")
+
+        if stored is not None:
+            m.update(stored)
+
+        m["name"] = clean_name(p.name.text()) or m["name"]
+
+        if kind != "code":
+
+            m["mode"] = p.mode.currentData()
+            m["axis"] = p.axis.currentData()
+            m["dir"] = [p.dx.value(), p.dy.value(), p.dz.value()]
+            m["speed"] = p.speed.text().strip()
+            m["inertia"] = p.inertia.value()
+            m["mass"] = p.mass.value()
+            m["scale"] = p.scale.value()
+            m["load"] = p.load.value()
+            m["load_start"] = p.load_start.value()
+            m["force_name"] = p.force_name.text().strip()
+            m["torque_src"] = p.torque_src.currentData()
+            m["torque_name"] = p.torque_name.text().strip()
+            m["force_src"] = p.force_src.currentData()
+            m["torque"] = p.torque.isChecked()
+            m["group"] = p.group.value()
+            m["magnets"] = p.magnets.isChecked()
+
+        m["extra"] = p.extra.toPlainText()
+        m["extra2"] = p.extra2.toPlainText()
+
+        return m
+
+    # --------------------------------------------------------
+
+    def update_visibility(self, kind):
+
+        if kind == "code":
+            return
+
+        p = self.pages[kind]
+
+        dynamic = p.mode.currentData() == "dynamic"
+
+        p.speed_row.setVisible(not dynamic)
+
+        p.scale_row.setVisible(dynamic)
+        p.load_row.setVisible(dynamic)
+        p.load_start_row.setVisible(dynamic)
+
+        if kind == "rotation":
+            p.inertia_row.setVisible(dynamic)
+            p.torque_src_row.setVisible(dynamic)
+            p.torque_name_row.setVisible(
+                dynamic and p.torque_src.currentData() == "custom")
+        else:
+            p.mass_row.setVisible(dynamic)
+            p.force_src_row.setVisible(dynamic)
+            p.force_name_row.setVisible(
+                dynamic and p.force_src.currentData() == "simulation")
+
+        p.group_row.setVisible(p.torque.isChecked())
+
+    # --------------------------------------------------------
+
+    def on_edited(self, kind):
+
+        if self.loading:
+            return
+
+        self.update_visibility(kind)
+        self.update_preview(kind)
+
+    # --------------------------------------------------------
+
+    def update_preview(self, kind):
+
+        if self.loading:
+            return
+
+        m = self.read_motion(kind)
+
+        text = motion_body_lines(m)
+
+        sim = motion_simulation_lines(m)
+
+        if sim:
+            text += "\n! Simulation section:\n" + "\n".join(sim) + "\n"
+
+        solvers = motion_solvers(m)
+
+        if solvers:
+            text += "\n! Solvers: " + ", ".join(solvers) + "\n"
+
+        if m["kind"] != "code" and m["torque"]:
+            text += "\n! Bodies: Torque Groups = Integer %d\n" % m["group"]
+
+        self.pages[kind].preview.setPlainText(text)
+
+    # --------------------------------------------------------
+
+    def persist(self):
+
+        save_data(self.doc(), self.data)
+
+    # --------------------------------------------------------
+
+    def save_loaded(self, kind):
+
+        stored = self.find(self.loaded.get(kind))
+
+        if stored is None:
+            return
+
+        new = self.read_motion(kind)
+
+        others = set(m["name"] for m in self.data["motions"]
+                     if m is not stored)
+
+        name = new["name"]
+        n = 2
+
+        while name in others:
+            name = "%s_%d" % (new["name"], n)
+            n += 1
+
+        new["name"] = name
+
+        stored.update(new)
+
+        self.persist()
+
+        p = self.pages[kind]
+
+        p.name.blockSignals(True)
+        p.name.setText(name)
+        p.name.blockSignals(False)
+
+        self.refresh_texts()
+
+    # --------------------------------------------------------
+
+    def refresh_texts(self):
+
+        for kind in KINDS:
+
+            p = self.pages[kind]
+
+            p.list.blockSignals(True)
+
+            for i in range(p.list.count()):
+
+                item = p.list.item(i)
+
+                m = self.find(item.data(QtCore.Qt.UserRole))
+
+                if m is not None:
+                    item.setText("%s   [%s]" % (m["name"], self.summary(m)))
+
+            p.list.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def unique_name(self, base):
+
+        names = set(m["name"] for m in self.data["motions"])
+
+        root = clean_name(base) or "Motion"
+
+        name = root
+        n = 2
+
+        while name in names:
+            name = "%s_%d" % (root, n)
+            n += 1
+
+        return name
+
+    # --------------------------------------------------------
+
+    def motion_new(self, kind):
+
+        self.save_loaded(kind)
+
+        defaults = {
+            "rotation": "Rotor",
+            "translation": "Mover",
+            "code": "MotionCode",
+        }
+
+        m = add_motion(self.data, kind, self.unique_name(defaults[kind]))
+
+        self.persist()
+
+        self.refresh_list(kind, select=m["uid"])
+
+    # --------------------------------------------------------
+
+    def motion_duplicate(self, kind):
+
+        src = self.find(self.loaded.get(kind))
+
+        if src is None:
+            return
+
+        self.save_loaded(kind)
+
+        m = add_motion(
+            self.data, kind, self.unique_name(src["name"] + "_copy")
+        )
+
+        for key in src:
+            if key not in ("uid", "name", "kind", "entities", "no_torque"):
+                m[key] = json.loads(json.dumps(src[key]))
+
+        self.persist()
+
+        self.refresh_list(kind, select=m["uid"])
+
+    # --------------------------------------------------------
+
+    def motion_delete(self, kind):
+
+        m = self.find(self.loaded.get(kind))
+
+        if m is None:
+            return
+
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete", "Delete '%s'?" % m["name"]
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self.loaded[kind] = None
+
+        self.data["motions"].remove(m)
+
+        self.persist()
+
+        self.refresh_list(kind)
+
+    # ========================================================
+    # ENTITIES
+    # ========================================================
+
+    def current_motion(self, kind):
+        return self.find(self.loaded.get(kind))
+
+    # --------------------------------------------------------
+
+    def row_entity(self, kind, row):
+
+        item = self.pages[kind].entities.item(row, 0)
+
+        return item.data(QtCore.Qt.UserRole) if item is not None else None
+
+    # --------------------------------------------------------
+
+    def style_torque_cell(self, kind, row, cur):
+        """Torque group cell of a row: only for the moving entities."""
+
+        t = self.pages[kind].entities
+
+        name = self.row_entity(kind, row)
+
+        item = t.item(row, 2)
+
+        if item is None or not name:
+            return
+
+        moving = cur is not None and name in cur["entities"]
+
+        if moving:
+            item.setFlags(
+                QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+            )
+            item.setCheckState(
+                QtCore.Qt.Unchecked if name in cur["no_torque"]
+                else QtCore.Qt.Checked
+            )
+        else:
+            item.setFlags(QtCore.Qt.NoItemFlags)
+            item.setCheckState(QtCore.Qt.Unchecked)
+
+    # --------------------------------------------------------
+
+    def refresh_entities(self, kind):
+
+        p = self.pages[kind]
+
+        doc = self.doc()
+
+        cur = self.current_motion(kind)
+
+        owner = {}
+
+        for m in self.data["motions"]:
+            for e in m["entities"]:
+                owner[e] = m
+
+        t = p.entities
+
+        t.blockSignals(True)
+
+        ents = get_surface_entities(doc)
+
+        t.setRowCount(len(ents))
+
+        for r, e in enumerate(ents):
+
+            text = entity_label(e)
+
+            o = owner.get(e.Name)
+
+            if o is not None and (cur is None or o is not cur):
+                text += "      ->  " + o["name"]
+
+            name_item = QtWidgets.QTableWidgetItem(text)
+            name_item.setFlags(
+                QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
+            )
+            name_item.setData(QtCore.Qt.UserRole, e.Name)
+
+            moves = QtWidgets.QTableWidgetItem("")
+            moves.setFlags(
+                QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+            )
+            moves.setCheckState(
+                QtCore.Qt.Checked
+                if (cur is not None and e.Name in cur["entities"])
+                else QtCore.Qt.Unchecked
+            )
+
+            t.setItem(r, 0, name_item)
+            t.setItem(r, 1, moves)
+            t.setItem(r, 2, QtWidgets.QTableWidgetItem(""))
+
+            ark = self.data.get("arkkio", {}).get(e.Name)
+
+            chk = QtWidgets.QTableWidgetItem("")
+            chk.setFlags(
+                QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+            )
+            chk.setCheckState(
+                QtCore.Qt.Checked if ark is not None
+                else QtCore.Qt.Unchecked
+            )
+            t.setItem(r, 3, chk)
+
+            for c, key in ((4, "r_in"), (5, "r_out")):
+
+                cell = QtWidgets.QTableWidgetItem(
+                    "%.6g" % ark[key] if ark is not None else ""
+                )
+                cell.setFlags(
+                    QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsEditable
+                    if ark is not None else QtCore.Qt.NoItemFlags
+                )
+                t.setItem(r, c, cell)
+
+            self.style_torque_cell(kind, r, cur)
+
+        if not ents:
+
+            t.setRowCount(1)
+
+            msg = QtWidgets.QTableWidgetItem(
+                "No Surface entities yet: create them with "
+                "ElmerEntities.FCMacro."
+            )
+            msg.setFlags(QtCore.Qt.NoItemFlags)
+
+            t.setItem(0, 0, msg)
+
+        t.blockSignals(False)
+
+        self.apply_filter(kind)
+
+    # --------------------------------------------------------
+
+    def apply_filter(self, kind):
+
+        p = self.pages[kind]
+
+        text = p.filter.text().strip().lower()
+
+        for r in range(p.entities.rowCount()):
+
+            item = p.entities.item(r, 0)
+
+            p.entities.setRowHidden(
+                r, bool(text) and item is not None
+                and text not in item.text().lower()
+            )
+
+    # --------------------------------------------------------
+
+    def set_entity(self, kind, entity_name, assign):
+        """An entity has one motion: it is removed from the others."""
+
+        cur = self.current_motion(kind)
+
+        if cur is None:
+            return
+
+        for m in self.data["motions"]:
+
+            if entity_name in m["entities"]:
+                m["entities"].remove(entity_name)
+
+            if entity_name in m["no_torque"]:
+                m["no_torque"].remove(entity_name)
+
+        if assign:
+            cur["entities"].append(entity_name)
+
+    # --------------------------------------------------------
+
+    def set_in_torque(self, motion, entity_name, in_torque):
+
+        if in_torque and entity_name in motion["no_torque"]:
+            motion["no_torque"].remove(entity_name)
+
+        if not in_torque and entity_name not in motion["no_torque"]:
+            motion["no_torque"].append(entity_name)
+
+    # --------------------------------------------------------
+
+    def on_arkkio_edit(self, kind, item, name):
+        """Air gap (Arkkio) columns: tick, R Inner, R Outer."""
+
+        t = self.pages[kind].entities
+        ark = self.data.setdefault("arkkio", {})
+        row = item.row()
+
+        t.blockSignals(True)
+
+        try:
+
+            if item.column() == 3:
+
+                on = item.checkState() == QtCore.Qt.Checked
+
+                if on:
+                    ark.setdefault(name, {"r_in": 0.0, "r_out": 0.0})
+                else:
+                    ark.pop(name, None)
+
+                for c, key in ((4, "r_in"), (5, "r_out")):
+
+                    cell = t.item(row, c)
+
+                    if cell is None:
+                        continue
+
+                    cell.setFlags(
+                        QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsEditable
+                        if on else QtCore.Qt.NoItemFlags
+                    )
+                    cell.setText("%.6g" % ark[name][key] if on else "")
+
+            elif name in ark:
+
+                key = "r_in" if item.column() == 4 else "r_out"
+
+                try:
+                    value = float(item.text().strip().replace(",", "."))
+                    if value < 0:
+                        raise ValueError
+                except ValueError:
+                    value = ark[name][key]
+
+                ark[name][key] = value
+                item.setText("%.6g" % value)
+
+        finally:
+
+            t.blockSignals(False)
+
+        self.persist()
+        self.update_preview(kind)
+
+    # --------------------------------------------------------
+
+    def on_entity_toggled(self, kind, item):
+
+        name = self.row_entity(kind, item.row())
+
+        if not name:
+            return
+
+        if item.column() in (3, 4, 5):
+            self.on_arkkio_edit(kind, item, name)
+            return
+
+        cur = self.current_motion(kind)
+
+        if cur is None:
+            return
+
+        checked = item.checkState() == QtCore.Qt.Checked
+
+        if item.column() == 1:
+
+            self.set_entity(kind, name, checked)
+
+            self.pages[kind].entities.blockSignals(True)
+            self.style_torque_cell(kind, item.row(), cur)
+            self.pages[kind].entities.blockSignals(False)
+
+        elif item.column() == 2:
+
+            self.set_in_torque(cur, name, checked)
+
+        self.persist()
+
+    # --------------------------------------------------------
+
+    def visible_entities(self, kind):
+
+        p = self.pages[kind]
+
+        names = []
+
+        for r in range(p.entities.rowCount()):
+
+            if p.entities.isRowHidden(r):
+                continue
+
+            name = self.row_entity(kind, r)
+
+            if name:
+                names.append(name)
+
+        return names
+
+    # --------------------------------------------------------
+
+    def bulk(self, kind, assign):
+
+        if self.current_motion(kind) is None:
+            return
+
+        for name in self.visible_entities(kind):
+            self.set_entity(kind, name, assign)
+
+        self.persist()
+
+        self.refresh_entities(kind)
+
+    # --------------------------------------------------------
+
+    def bulk_torque(self, kind, on):
+        """Tick / untick the torque group of the shown moving entities."""
+
+        cur = self.current_motion(kind)
+
+        if cur is None:
+            return
+
+        for name in self.visible_entities(kind):
+
+            if name in cur["entities"]:
+                self.set_in_torque(cur, name, on)
+
+        self.persist()
+
+        self.refresh_entities(kind)
+
+    # --------------------------------------------------------
+
+    def select_entities(self, names):
+
+        try:
+
+            doc = self.doc()
+
+            Gui.Selection.clearSelection()
+
+            for n in names:
+
+                ent = doc.getObject(n)
+
+                link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+                if not link or link[0] is None:
+                    continue
+
+                for s in link[1]:
+                    Gui.Selection.addSelection(
+                        link[0].Document.Name, link[0].Name, s
+                    )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+
+    def highlight_row(self, kind, row):
+
+        name = self.row_entity(kind, row)
+
+        if name:
+            self.select_entities([name])
+
+    # ========================================================
+    # WRITE
+    # ========================================================
+
+    def save_all(self):
+
+        for kind in KINDS:
+            self.save_loaded(kind)
+
+    # --------------------------------------------------------
+
+    def write_files(self):
+
+        try:
+
+            self.save_all()
+            self.store_settings()
+
+            errors = validate_motions(self.data)
+
+            if errors:
+                raise RuntimeError("\n".join(errors))
+
+            doc = self.doc()
+
+            # body ids for the torque component(s)
+            bodies = None
+            warning = ""
+
+            try:
+
+                path = self.mesh_names_path()
+
+                if os.path.isfile(path):
+                    bodies = parse_mesh_names(path)[0]
+                else:
+                    warning = (
+                        "mesh.names not found: the torque component has no "
+                        "Master Bodies yet (write again after meshing)."
+                    )
+
+            except Exception as e:
+
+                warning = str(e)
+
+            def labels_of(name):
+
+                o = doc.getObject(name)
+
+                return entity_label(o) if o is not None else name
+
+            def ids_of(name):
+
+                if bodies is None:
+                    return None
+
+                return bodies.get(labels_of(name))
+
+            folder = os.path.join(self.project_folder(), "motion")
+
+            extra = write_motion_files(
+                self.data, folder, ids_of, labels_of
+            )
+
+            # compile the Fortran solvers into the project folder
+            compile_msgs = []
+            compile_ok = True
+
+            names = [s["name"] for s in all_solvers(self.data)]
+
+            needs_compile = any(n in SOLVER_SOURCES for n in names)
+
+            if needs_compile and self.auto_compile.isChecked():
+
+                QtWidgets.QApplication.setOverrideCursor(
+                    QtCore.Qt.WaitCursor
+                )
+
+                try:
+
+                    compile_msgs, compile_ok = compile_solvers(
+                        self.project_folder(), folder, names,
+                        self.elmerf90.text().strip() or "elmerf90"
+                    )
+
+                finally:
+
+                    QtWidgets.QApplication.restoreOverrideCursor()
+
+            msg = (
+                "%d motion(s) written to:\n%s\n"
+                "<name>.sif, simulation.sif, solvers.sif, "
+                "torque_components.sif, motion.json"
+                % (len(self.data["motions"]), folder)
+            )
+
+            if extra:
+                msg += "\nSolver sources: " + ", ".join(extra)
+
+            if compile_msgs:
+                msg += "\n" + "\n".join(compile_msgs)
+            elif needs_compile:
+                msg += (
+                    "\nAutomatic compilation is off: run "
+                    "motion/build_solvers.sh (elmerf90)."
+                )
+
+            if not compile_ok:
+                warning = (
+                    warning + "\n" if warning else ""
+                ) + (
+                    "A Fortran solver could not be compiled: the "
+                    "simulation will not start until it is."
+                )
+
+            magnets = update_magnets(doc, self.data)
+
+            if magnets:
+                msg += "\n" + magnets
+
+            if warning:
+                msg += "\n\nWarning: " + warning
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Motion", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Motion", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+            self.save_all()
+            self.store_settings()
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Motion",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_motion_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_motion_dialog = MotionDialog(Gui.getMainWindow())
+    Gui._elmer_motion_dialog.show()

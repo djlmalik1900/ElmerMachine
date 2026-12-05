@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="gradient1" x1="0%" y1="50%" y2="50%">
+      <stop offset="0" stop-color="#f96"/>
+      <stop offset="1" stop-color="#ff5e62"/>
+    </linearGradient>
+  </defs>
+  <path id="shape2" d="M364.544 281.6 659.456 281.6C705.264706 281.6 742.4 318.735294 742.4 364.544L742.4 659.456C742.4 705.264706 705.264706 742.4 659.456 742.4L364.544 742.4C318.735294 742.4 281.6 705.264706 281.6 659.456L281.6 364.544C281.6 318.735294 318.735294 281.6 364.544 281.6Z" transform="matrix(2.217932 0 0 2.249252 -597.729265 -632.7749)" fill="#fff" stroke="none"/>
+  <path id="shape1" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(1.99854 0 0 0.570094 -503.867876 470.925342)" fill="#673ab7" stroke="#fff" stroke-width="8.5"/>
+  <path id="shape1-3" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(1.99854 0 0 0.570094 -523.763179 339.57558)" fill="#8bc34a" stroke="#fff" stroke-width="8.5"/>
+  <path id="shape1-2" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(1.99854 0 0 0.570094 -503.867876 151.402676)" fill="#ff5722" stroke="#fff" stroke-width="8.5"/>
+  <path id="shape1-1" d="M396.8 281.6 742.4 281.6 627.2 742.4 281.6 742.4Z" transform="matrix(1.99854 0 0 0.570094 -494.642486 -54.382948)" fill="#36c" stroke="#fff" stroke-width="8"/>
+  <text id="text1" x="83.783961" y="123.655649" transform="matrix(14.700217 0 0 14.658439 -934.142676 -1049.785048)" fill="#fff" font-size="50" font-weight="700">E</text>
+</svg>

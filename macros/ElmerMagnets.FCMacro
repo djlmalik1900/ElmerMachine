@@ -1,0 +1,1393 @@
+# -*- coding: utf-8 -*-
+# ElmerMagnets.FCMacro
+#
+# Magnetization of permanent magnets for Elmer FEM.
+#
+# The magnitude comes from the material (ElmerMaterials macro):
+#       M = Br / (mu0 * mur)
+# The direction is defined here, per magnet entity:
+#   * Angle (degrees)           M*cos(theta), M*sin(theta)
+#   * Vector (x, y, z)          components of the direction
+#   * Normal of an edge / face  pick an edge (2D) or a face (3D) in the
+#                               3D view: the normal is found automatically
+#   * Radial                    outward from the center of the entity
+# "Flip" reverses the direction (S pole instead of N pole).
+#
+# Rotation (magnets on the rotor):
+#   * Stationary                fixed values
+#   * Rotor, fixed speed        theta = theta0 + <time expression>
+#   * Rotor, Kinematics         theta = theta0 + Rotor Angle (variable of
+#                               the Kinematics solver, in rad)
+#
+# Output (<project>/magnets/): one .sif per magnet with the
+# "Magnetization 1/2/3" lines, and magnetization.json.
+# Elmer does not accept the magnetization in a body force: the writer
+# (ElmerWriteRun) creates one MATERIAL per magnet: the include of its base
+# material (e.g. materials/NdFeB.sif) followed by these lines, e.g.
+#     Material 6
+#       Name = "Np1"
+#       include "materials/NdFeB.sif"
+#       Magnetization 1 = Variable time ...
+#     End
+# The motion (Mesh Rotate) stays in the body force of the rotor bodies.
+
+import json
+import math
+import os
+import re
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide6 import QtWidgets, QtCore, QtGui
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerMagnets"
+
+DEF_MARKER = "ElmerMagnetEntity"        # link to the entity
+
+ENTITY_TYPE_PROP = "ElmerEntityType"    # from ElmerEntities.FCMacro
+ENTITY_GEOM_PROP = "Geometry"
+
+MATERIAL_MARKER = "ElmerMaterialType"   # from ElmerMaterials.FCMacro
+
+DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
+
+MU0 = 4e-7 * math.pi
+
+# rotor angle used for rotating magnets (radians)
+DEFAULT_TIME_EXPR = "2*pi*f/pp*(1-slip)*tx"      # with: Variable time
+DEFAULT_KIN_VARIABLE = "Rotor Angle"             # exported by Kinematics
+
+MODES = [
+    ("angle", "Angle (degrees)"),
+    ("vector", "Vector (x, y, z)"),
+    ("geometry", "Normal of selected edge / face"),
+    ("radial", "Radial (outward from the entity center)"),
+]
+
+ROTATIONS = [
+    ("static", "Stationary"),
+    ("time", "Rotates with the rotor - fixed speed (time)"),
+    ("kinematics", "Rotates with the rotor - Kinematics (Rotor Angle)"),
+]
+
+
+# ------------------------------------------------------------
+# HELPERS
+# ------------------------------------------------------------
+
+def natural_key(text):
+    return [
+        int(t) if t.isdigit() else t.lower()
+        for t in re.split(r"(\d+)", text)
+    ]
+
+
+def clean_name(text):
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", text.strip())
+
+
+def fmt(v):
+    return "%.10g" % v
+
+
+def clean(v):
+    return 0.0 if abs(v) < 1e-12 else v
+
+
+def default_def():
+    return {
+        "mode": "angle",
+        "angle": 0.0,
+        "vec": [1.0, 0.0, 0.0],
+        "flip": False,
+        "rotation": "static",
+        "src": None,            # (object, "Edge12") for 'geometry'
+    }
+
+
+# ------------------------------------------------------------
+# DOCUMENT: entities, materials, definitions
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Magnets"
+
+    for name, value in (
+        ("ProjectDir", ""),
+        ("TimeExpression", DEFAULT_TIME_EXPR),
+        ("KinematicsVariable", DEFAULT_KIN_VARIABLE),
+    ):
+        if name not in grp.PropertiesList:
+            grp.addProperty("App::PropertyString", name, "Elmer", "")
+            setattr(grp, name, value)
+
+    return grp
+
+
+def settings(doc):
+
+    grp = get_group(doc)
+
+    return {
+        "time_expr": grp.TimeExpression.strip() or DEFAULT_TIME_EXPR,
+        "kin_var": grp.KinematicsVariable.strip() or DEFAULT_KIN_VARIABLE,
+    }
+
+
+def get_pm_entities(doc):
+    """[(entity, material)] for Surface entities with a magnet material."""
+
+    result = []
+
+    for m in doc.Objects:
+
+        if MATERIAL_MARKER not in m.PropertiesList:
+            continue
+
+        if getattr(m, MATERIAL_MARKER) != "Permanent magnet":
+            continue
+
+        if "Entities" not in m.PropertiesList:
+            continue
+
+        for e in m.Entities:
+            result.append((e, m))
+
+    result.sort(key=lambda t: natural_key(t[0].Label))
+
+    return result
+
+
+def magnet_M(material):
+    """Magnitude of the magnetization [A/m]."""
+
+    mur = getattr(material, "RelPermeability", 1.0)
+    br = getattr(material, "Br", 0.0)
+
+    if mur <= 0:
+        return 0.0
+
+    return br / (MU0 * mur)
+
+
+def find_def_obj(doc, ent):
+
+    for o in doc.Objects:
+
+        if DEF_MARKER in o.PropertiesList:
+
+            link = getattr(o, DEF_MARKER)
+
+            if link is not None and link.Name == ent.Name:
+                return o
+
+    return None
+
+
+def obj_to_def(obj):
+
+    d = default_def()
+
+    d["mode"] = obj.Mode
+    d["angle"] = obj.Angle
+    d["vec"] = [obj.Vx, obj.Vy, obj.Vz]
+    d["flip"] = bool(obj.Flip)
+    d["rotation"] = obj.Rotation
+
+    link = getattr(obj, "Source", None)
+
+    if link and link[0] is not None and link[1]:
+        d["src"] = (link[0], link[1][0])
+
+    return d
+
+
+def save_def(doc, ent, d):
+    """Create / update the definition object of an entity."""
+
+    obj = find_def_obj(doc, ent)
+
+    if obj is None:
+
+        obj = doc.addObject("App::FeaturePython", "ElmerMagnetization")
+
+        obj.addProperty("App::PropertyLink", DEF_MARKER, "Elmer",
+                        "Magnet entity")
+        obj.addProperty("App::PropertyString", "Mode", "Elmer", "")
+        obj.addProperty("App::PropertyFloat", "Angle", "Elmer",
+                        "Direction angle [deg]")
+        obj.addProperty("App::PropertyFloat", "Vx", "Elmer", "")
+        obj.addProperty("App::PropertyFloat", "Vy", "Elmer", "")
+        obj.addProperty("App::PropertyFloat", "Vz", "Elmer", "")
+        obj.addProperty("App::PropertyBool", "Flip", "Elmer", "")
+        obj.addProperty("App::PropertyString", "Rotation", "Elmer", "")
+        obj.addProperty("App::PropertyLinkSub", "Source", "Elmer",
+                        "Edge / face used for the normal")
+
+        setattr(obj, DEF_MARKER, ent)
+
+        obj.Label = clean_name(ent.Label) + "_M"
+
+        get_group(doc).addObject(obj)
+
+    obj.Mode = d["mode"]
+    obj.Angle = d["angle"]
+    obj.Vx, obj.Vy, obj.Vz = d["vec"]
+    obj.Flip = bool(d["flip"])
+    obj.Rotation = d["rotation"]
+
+    if d["src"] is not None:
+        obj.Source = (d["src"][0], [d["src"][1]])
+
+    return obj
+
+
+# ------------------------------------------------------------
+# GEOMETRY
+# ------------------------------------------------------------
+
+def entity_center(ent):
+    """Average center of mass of the faces of an entity."""
+
+    link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+    if not link or link[0] is None:
+        return None
+
+    base, subs = link[0], list(link[1])
+
+    pts = []
+
+    if not subs:
+
+        # 3D: the entity is a whole object (a solid)
+        try:
+            pts.append(base.Shape.CenterOfMass)
+        except Exception:
+            pass
+
+    for s in subs:
+
+        try:
+            pts.append(base.Shape.getElement(s).CenterOfMass)
+        except Exception:
+            pass
+
+    if not pts:
+        return None
+
+    c = App.Vector(0, 0, 0)
+
+    for p in pts:
+        c = c + p
+
+    return c * (1.0 / len(pts))
+
+
+def normal_of(base, sub, center):
+    """
+    Unit normal of an edge (2D: z x tangent) or of a face (3D).
+    The sign is chosen so that it points away from 'center'
+    (outward from the magnet).
+    """
+
+    shape = base.Shape.getElement(sub)
+
+    if sub.startswith("Edge"):
+
+        p = 0.5 * (shape.FirstParameter + shape.LastParameter)
+
+        pt = shape.valueAt(p)
+        t = shape.tangentAt(p)
+
+        n = App.Vector(-t.y, t.x, 0)
+
+    elif sub.startswith("Face"):
+
+        u0, u1, v0, v1 = shape.ParameterRange
+
+        n = shape.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+
+        pt = shape.CenterOfMass
+
+    else:
+        raise ValueError("Pick an edge or a face.")
+
+    if n.Length < 1e-12:
+        raise ValueError("The normal could not be calculated.")
+
+    n.normalize()
+
+    if center is not None and (pt - center).dot(n) < 0:
+        n = n * -1.0
+
+    return (n.x, n.y, n.z)
+
+
+def compute_direction(d, ent):
+    """Unit direction vector (x, y, z) of a magnet definition."""
+
+    mode = d["mode"]
+
+    if mode == "angle":
+
+        a = math.radians(d["angle"])
+        v = (math.cos(a), math.sin(a), 0.0)
+
+    elif mode == "vector":
+
+        x, y, z = d["vec"]
+
+        n = math.sqrt(x * x + y * y + z * z)
+
+        if n < 1e-12:
+            raise ValueError("The direction vector is zero.")
+
+        v = (x / n, y / n, z / n)
+
+    elif mode == "geometry":
+
+        if d["src"] is None:
+            raise ValueError("Pick an edge or a face first.")
+
+        v = normal_of(d["src"][0], d["src"][1], entity_center(ent))
+
+    elif mode == "radial":
+
+        c = entity_center(ent)
+
+        if c is None or math.hypot(c.x, c.y) < 1e-12:
+            raise ValueError("The radial direction is undefined here.")
+
+        n = math.hypot(c.x, c.y)
+
+        v = (c.x / n, c.y / n, 0.0)
+
+    else:
+        raise ValueError("Unknown mode: " + str(mode))
+
+    if d["flip"]:
+        v = (-v[0], -v[1], -v[2])
+
+    return tuple(clean(c) for c in v)
+
+
+# ------------------------------------------------------------
+# SIF TEXT
+# ------------------------------------------------------------
+
+def magnet_text(name, mat_name, M, vec, rotation, sett):
+    """'Magnetization' lines of the Material of one magnet."""
+
+    vx, vy, vz = vec
+
+    hxy = math.hypot(vx, vy)
+
+    theta0 = math.atan2(vy, vx) if hxy > 1e-12 else 0.0
+
+    L = []
+
+    L.append("  ! Magnet %s  (material %s)" % (name, mat_name))
+    L.append(
+        "  ! M = %s A/m, direction (%s, %s, %s), theta0 = %s deg, "
+        "rotation: %s" % (
+            fmt(M), fmt(vx), fmt(vy), fmt(vz),
+            fmt(math.degrees(theta0)), rotation
+        )
+    )
+
+    if rotation == "static":
+
+        for i, c in enumerate((vx, vy, vz), start=1):
+            L.append(
+                "  Magnetization %d = Real %s" % (i, fmt(clean(M * c)))
+            )
+
+    else:
+
+        if rotation == "time":
+            var = "time"
+            expr = sett["time_expr"]
+        else:
+            var = '"%s"' % sett["kin_var"]
+            expr = "tx"
+
+        for i, fn in ((1, "cos"), (2, "sin")):
+
+            if hxy < 1e-12:
+
+                L.append("  Magnetization %d = Real 0" % i)
+
+            else:
+
+                L.append("  Magnetization %d = Variable %s" % (i, var))
+                L.append(
+                    '    Real MATC "%s*%s(%s + %s)"'
+                    % (fmt(M * hxy), fn, fmt(theta0), expr)
+                )
+
+        L.append("  Magnetization 3 = Real %s" % fmt(clean(M * vz)))
+
+    return "\n".join(L) + "\n"
+
+
+# ------------------------------------------------------------
+# FILES
+# ------------------------------------------------------------
+
+def write_magnet_files(doc, project_dir):
+    """Returns (folder, written, undefined names, error messages)."""
+
+    mdir = os.path.join(project_dir, "magnets")
+
+    os.makedirs(mdir, exist_ok=True)
+
+    sett = settings(doc)
+
+    data = []
+    undefined = []
+    errors = []
+
+    for ent, mat in get_pm_entities(doc):
+
+        obj = find_def_obj(doc, ent)
+
+        if obj is None:
+            undefined.append(clean_name(ent.Label))
+            continue
+
+        d = obj_to_def(obj)
+
+        try:
+            vec = compute_direction(d, ent)
+        except Exception as e:
+            errors.append("%s: %s" % (ent.Label, e))
+            continue
+
+        M = magnet_M(mat)
+
+        name = clean_name(ent.Label)
+
+        text = magnet_text(name, mat.Label, M, vec, d["rotation"], sett)
+
+        with open(os.path.join(mdir, name + ".sif"), "w") as f:
+            f.write("! Generated by ElmerMagnets.FCMacro\n")
+            f.write(text)
+
+        data.append({
+            "entity": name,
+            "material": mat.Label,
+            "M": M,
+            "mode": d["mode"],
+            "direction": list(vec),
+            "theta0_deg": math.degrees(math.atan2(vec[1], vec[0])),
+            "flip": d["flip"],
+            "rotation": d["rotation"],
+            "time_expression": sett["time_expr"],
+            "kinematics_variable": sett["kin_var"],
+            "file": name + ".sif",
+        })
+
+    with open(os.path.join(mdir, "magnetization.json"), "w") as f:
+        json.dump({"magnets": data}, f, indent=2)
+
+    return mdir, len(data), undefined, errors
+
+
+# ------------------------------------------------------------
+# DIALOG
+# ------------------------------------------------------------
+
+class MagnetDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Magnets")
+        self.setMinimumSize(1000, 640)
+
+        self.rows = []              # [(entity, material)]
+        self.loaded = None          # entity name being edited
+        self.loading = False
+        self.dirty = False
+        self.src = None             # (object, sub) of the editor
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Magnets")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        layout.addLayout(self.build_top())
+
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+
+        split.addWidget(self.build_table())
+        split.addWidget(self.build_editor())
+        split.setStretchFactor(0, 1)
+
+        layout.addWidget(split, 1)
+
+        bottom = QtWidgets.QHBoxLayout()
+
+        write_button = QtWidgets.QPushButton("Write magnet files")
+        write_button.setMinimumHeight(36)
+        write_button.clicked.connect(self.write_files)
+
+        close_button = QtWidgets.QPushButton("Close")
+        close_button.clicked.connect(self.close)
+
+        bottom.addWidget(write_button)
+        bottom.addWidget(close_button)
+
+        layout.addLayout(bottom)
+
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+
+        layout.addWidget(self.status)
+
+        self.refresh_table()
+
+    # --------------------------------------------------------
+
+    def doc(self):
+        return App.ActiveDocument
+
+    # --------------------------------------------------------
+    # TOP: project folder + rotor angle settings
+    # --------------------------------------------------------
+
+    def initial_project_dir(self):
+
+        doc = self.doc()
+
+        grp = get_group(doc)
+
+        if grp.ProjectDir:
+            return grp.ProjectDir
+
+        mat = doc.getObject("ElmerMaterials")
+
+        if mat is not None and "ProjectDir" in mat.PropertiesList \
+                and mat.ProjectDir:
+            return mat.ProjectDir
+
+        if doc.FileName:
+            return os.path.dirname(doc.FileName)
+
+        return DEFAULT_PROJECTS
+
+    # --------------------------------------------------------
+
+    def build_top(self):
+
+        grid = QtWidgets.QGridLayout()
+
+        grid.addWidget(QtWidgets.QLabel("Project folder:"), 0, 0)
+
+        self.project_dir = QtWidgets.QLineEdit(self.initial_project_dir())
+        self.project_dir.editingFinished.connect(self.store_settings)
+
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(self.browse_project_dir)
+
+        grid.addWidget(self.project_dir, 0, 1)
+        grid.addWidget(browse, 0, 2)
+
+        grid.addWidget(
+            QtWidgets.QLabel("Rotor angle, fixed speed [rad]:"), 1, 0
+        )
+
+        grp = get_group(self.doc())
+
+        self.time_expr = QtWidgets.QLineEdit(grp.TimeExpression)
+        self.time_expr.setToolTip(
+            "MATC expression of 'tx' (= time), in radians. It uses the "
+            "variables f, pp and slip defined in the sif file."
+        )
+        self.time_expr.editingFinished.connect(self.store_settings)
+
+        grid.addWidget(self.time_expr, 1, 1, 1, 2)
+
+        grid.addWidget(
+            QtWidgets.QLabel("Kinematics variable (rad):"), 2, 0
+        )
+
+        self.kin_var = QtWidgets.QLineEdit(grp.KinematicsVariable)
+        self.kin_var.editingFinished.connect(self.store_settings)
+
+        grid.addWidget(self.kin_var, 2, 1, 1, 2)
+
+        grid.setColumnStretch(1, 1)
+
+        return grid
+
+    # --------------------------------------------------------
+
+    def store_settings(self):
+
+        grp = get_group(self.doc())
+
+        grp.ProjectDir = self.project_dir.text().strip()
+        grp.TimeExpression = self.time_expr.text().strip()
+        grp.KinematicsVariable = self.kin_var.text().strip()
+
+    # --------------------------------------------------------
+
+    def browse_project_dir(self):
+
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Project folder",
+            self.project_dir.text() or os.path.expanduser("~")
+        )
+
+        if d:
+            self.project_dir.setText(d)
+            self.store_settings()
+
+    # --------------------------------------------------------
+    # LEFT: table of magnets
+    # --------------------------------------------------------
+
+    def build_table(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        lay.addWidget(QtWidgets.QLabel(
+            "Magnet entities (Surface entities with a "
+            "'Permanent magnet' material):"
+        ))
+
+        self.table = QtWidgets.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(
+            ["Entity", "M [A/m]", "Direction", "Rotation", "Defined"]
+        )
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows
+        )
+        self.table.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection
+        )
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.currentCellChanged.connect(self.on_row_changed)
+
+        lay.addWidget(self.table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        copy_button = QtWidgets.QPushButton("Copy settings to selected rows")
+        copy_button.clicked.connect(self.copy_to_selected)
+
+        alt_button = QtWidgets.QPushButton("Alternate N / S on selected rows")
+        alt_button.clicked.connect(self.alternate_selected)
+
+        row.addWidget(copy_button)
+        row.addWidget(alt_button)
+
+        lay.addLayout(row)
+
+        hint = QtWidgets.QLabel(
+            "Many magnets: select the rows (Shift / Ctrl), set mode "
+            "(e.g. Radial) and rotation on the right, press 'Copy settings', "
+            "then 'Alternate N / S'. 'Copy' does not copy a picked "
+            "edge/face (that is specific to each magnet)."
+        )
+        hint.setWordWrap(True)
+
+        lay.addWidget(hint)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def refresh_table(self):
+
+        doc = self.doc()
+
+        self.rows = get_pm_entities(doc)
+
+        keep = self.loaded
+
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.rows))
+
+        for r, (ent, mat) in enumerate(self.rows):
+
+            for c, text in enumerate(self.row_texts(ent, mat)):
+                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+
+        if not self.rows:
+            self.status.setText(
+                "No magnet entities yet: create Surface entities "
+                "(ElmerEntities) and give them a 'Permanent magnet' "
+                "material (ElmerMaterials)."
+            )
+            self.loaded = None
+            return
+
+        row = 0
+
+        for r, (ent, mat) in enumerate(self.rows):
+            if ent.Name == keep:
+                row = r
+
+        self.loaded = None
+
+        self.table.setCurrentCell(row, 0)
+
+        self.on_row_changed(row, 0, -1, -1)
+
+    # --------------------------------------------------------
+
+    def row_texts(self, ent, mat):
+        """Texts of one row of the table, read from the document."""
+
+        obj = find_def_obj(self.doc(), ent)
+
+        if obj is None:
+            direction, rotation, defined = "-", "-", "no"
+        else:
+            d = obj_to_def(obj)
+            direction = self.direction_text(d, ent)
+            rotation = dict(ROTATIONS)[d["rotation"]].split(" - ")[0] \
+                if d["rotation"] != "static" else "Stationary"
+            defined = "yes"
+
+        return [clean_name(ent.Label), "%.6g" % magnet_M(mat),
+                direction, rotation, defined]
+
+    # --------------------------------------------------------
+
+    def update_rows(self, names=None):
+        """Refresh the cells of some rows (all if names is None)."""
+
+        self.table.blockSignals(True)
+
+        for r, (ent, mat) in enumerate(self.rows):
+
+            if names is not None and ent.Name not in names:
+                continue
+
+            for c, text in enumerate(self.row_texts(ent, mat)):
+                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+        self.table.blockSignals(False)
+
+        self.table.viewport().update()
+
+    # --------------------------------------------------------
+
+    def direction_text(self, d, ent):
+
+        try:
+            v = compute_direction(d, ent)
+            return "(%.3f, %.3f, %.3f)" % v
+        except Exception as e:
+            return "? " + str(e)
+
+    # --------------------------------------------------------
+    # RIGHT: editor
+    # --------------------------------------------------------
+
+    def build_editor(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        self.editor_title = QtWidgets.QLabel("")
+        self.editor_title.setStyleSheet("font-weight:bold;")
+        lay.addWidget(self.editor_title)
+
+        form = QtWidgets.QFormLayout()
+
+        self.f_mode = QtWidgets.QComboBox()
+
+        for key, label in MODES:
+            self.f_mode.addItem(label, key)
+
+        self.f_angle = self.make_spin(-3600.0, 3600.0, 3, " deg")
+        self.f_vx = self.make_spin(-1e6, 1e6, 4)
+        self.f_vy = self.make_spin(-1e6, 1e6, 4)
+        self.f_vz = self.make_spin(-1e6, 1e6, 4)
+
+        vrow = QtWidgets.QHBoxLayout()
+
+        for lab, w in (("x", self.f_vx), ("y", self.f_vy),
+                       ("z", self.f_vz)):
+            vrow.addWidget(QtWidgets.QLabel(lab))
+            vrow.addWidget(w)
+
+        self.pick_button = QtWidgets.QPushButton(
+            "Use the edge / face selected in 3D"
+        )
+        self.pick_button.clicked.connect(self.pick_source)
+
+        self.src_label = QtWidgets.QLabel("none")
+
+        self.f_flip = QtWidgets.QCheckBox("Flip direction (reverse N / S)")
+
+        self.f_rot = QtWidgets.QComboBox()
+
+        for key, label in ROTATIONS:
+            self.f_rot.addItem(label, key)
+
+        form.addRow("Direction mode:", self.f_mode)
+        form.addRow("Angle:", self.f_angle)
+        form.addRow("Vector:", vrow)
+        form.addRow(self.pick_button)
+        form.addRow("Picked:", self.src_label)
+        form.addRow(self.f_flip)
+        form.addRow("Rotation:", self.f_rot)
+
+        lay.addLayout(form)
+
+        self.result = QtWidgets.QLabel("")
+        self.result.setWordWrap(True)
+
+        lay.addWidget(self.result)
+
+        lay.addWidget(QtWidgets.QLabel("Generated lines:"))
+
+        self.preview = QtWidgets.QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont
+        ))
+
+        lay.addWidget(self.preview, 1)
+
+        for w in (self.f_angle, self.f_vx, self.f_vy, self.f_vz):
+            w.valueChanged.connect(self.on_edited)
+
+        self.f_mode.currentIndexChanged.connect(self.on_edited)
+        self.f_flip.stateChanged.connect(self.on_edited)
+        self.f_rot.currentIndexChanged.connect(self.on_edited)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def make_spin(self, lo, hi, decimals, suffix=""):
+
+        s = QtWidgets.QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setDecimals(decimals)
+
+        if suffix:
+            s.setSuffix(suffix)
+
+        return s
+
+    # --------------------------------------------------------
+
+    def current_entity(self):
+
+        if not self.loaded:
+            return None, None
+
+        for ent, mat in self.rows:
+            if ent.Name == self.loaded:
+                return ent, mat
+
+        return None, None
+
+    # --------------------------------------------------------
+
+    def read_editor(self):
+
+        return {
+            "mode": self.f_mode.currentData(),
+            "angle": self.f_angle.value(),
+            "vec": [self.f_vx.value(), self.f_vy.value(),
+                    self.f_vz.value()],
+            "flip": self.f_flip.isChecked(),
+            "rotation": self.f_rot.currentData(),
+            "src": self.src,
+        }
+
+    # --------------------------------------------------------
+
+    def load_editor(self, d):
+
+        self.loading = True
+
+        self.f_mode.setCurrentIndex(
+            max(0, self.f_mode.findData(d["mode"]))
+        )
+        self.f_angle.setValue(d["angle"])
+        self.f_vx.setValue(d["vec"][0])
+        self.f_vy.setValue(d["vec"][1])
+        self.f_vz.setValue(d["vec"][2])
+        self.f_flip.setChecked(bool(d["flip"]))
+        self.f_rot.setCurrentIndex(
+            max(0, self.f_rot.findData(d["rotation"]))
+        )
+
+        self.src = d["src"]
+
+        self.loading = False
+
+        self.update_enabled()
+        self.update_src_label()
+        self.update_result()
+
+    # --------------------------------------------------------
+
+    def update_enabled(self):
+
+        mode = self.f_mode.currentData()
+
+        self.f_angle.setEnabled(mode == "angle")
+
+        for w in (self.f_vx, self.f_vy, self.f_vz):
+            w.setEnabled(mode == "vector")
+
+        self.pick_button.setEnabled(mode == "geometry")
+
+    # --------------------------------------------------------
+
+    def update_src_label(self):
+
+        if self.src is None:
+            self.src_label.setText("none")
+        else:
+            self.src_label.setText(
+                "%s . %s" % (self.src[0].Label, self.src[1])
+            )
+
+    # --------------------------------------------------------
+
+    def on_edited(self, *args):
+
+        if self.loading:
+            return
+
+        self.dirty = True
+
+        self.update_enabled()
+        self.update_result()
+
+        # save at once and show it in the table (no need to change row)
+        ent, mat = self.current_entity()
+
+        if ent is not None:
+            self.save_current()
+            self.update_rows({ent.Name})
+
+    # --------------------------------------------------------
+
+    def update_result(self):
+
+        ent, mat = self.current_entity()
+
+        if ent is None:
+            self.result.setText("")
+            self.preview.setPlainText("")
+            return
+
+        d = self.read_editor()
+
+        M = magnet_M(mat)
+
+        try:
+
+            v = compute_direction(d, ent)
+
+            theta = math.degrees(math.atan2(v[1], v[0]))
+
+            self.result.setText(
+                "Material %s:  M = %.6g A/m\n"
+                "Direction = (%.4f, %.4f, %.4f),  theta0 = %.3f deg\n"
+                "M at t = 0:  (%.6g, %.6g, %.6g) A/m"
+                % (mat.Label, M, v[0], v[1], v[2], theta,
+                   M * v[0], M * v[1], M * v[2])
+            )
+
+            self.result.setStyleSheet("")
+
+            sett = {
+                "time_expr": self.time_expr.text().strip()
+                or DEFAULT_TIME_EXPR,
+                "kin_var": self.kin_var.text().strip()
+                or DEFAULT_KIN_VARIABLE,
+            }
+
+            self.preview.setPlainText(
+                magnet_text(clean_name(ent.Label), mat.Label, M, v,
+                            d["rotation"], sett)
+            )
+
+        except Exception as e:
+
+            self.result.setText(str(e))
+            self.result.setStyleSheet("color: #c03030;")
+            self.preview.setPlainText("")
+
+    # --------------------------------------------------------
+    # PICK EDGE / FACE
+    # --------------------------------------------------------
+
+    def pick_source(self):
+
+        try:
+
+            for s in Gui.Selection.getSelectionEx():
+
+                for sub in s.SubElementNames:
+
+                    sub = sub.split(".")[-1]
+
+                    if sub.startswith("Edge") or sub.startswith("Face"):
+
+                        self.src = (s.Object, sub)
+
+                        self.update_src_label()
+
+                        self.dirty = True
+
+                        self.update_result()
+
+                        ent, mat = self.current_entity()
+
+                        if ent is not None:
+                            self.save_current()
+                            self.update_rows({ent.Name})
+
+                        return
+
+            raise ValueError(
+                "Select an edge (2D) or a face (3D) in the 3D view first."
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Magnets", str(e)
+            )
+
+    # --------------------------------------------------------
+    # ROW CHANGE / SAVE
+    # --------------------------------------------------------
+
+    def on_row_changed(self, row, col, prev_row, prev_col):
+
+        if self.loaded and self.dirty:
+            self.save_current()
+
+        if row < 0 or row >= len(self.rows):
+            return
+
+        ent, mat = self.rows[row]
+
+        self.loaded = ent.Name
+
+        obj = find_def_obj(self.doc(), ent)
+
+        d = obj_to_def(obj) if obj is not None else default_def()
+
+        self.dirty = False
+
+        self.editor_title.setText(
+            "%s   (material %s)" % (clean_name(ent.Label), mat.Label)
+        )
+
+        self.load_editor(d)
+
+        self.highlight(ent)
+
+    # --------------------------------------------------------
+
+    def save_current(self):
+
+        ent, mat = self.current_entity()
+
+        if ent is None or not self.dirty:
+            return
+
+        d = self.read_editor()
+
+        try:
+            compute_direction(d, ent)
+        except Exception as e:
+            self.status.setText(
+                "Not saved (%s): %s" % (clean_name(ent.Label), e)
+            )
+            return
+
+        save_def(self.doc(), ent, d)
+
+        self.dirty = False
+
+        self.status.setText("Saved: " + clean_name(ent.Label))
+
+    # --------------------------------------------------------
+
+    def highlight(self, ent):
+
+        try:
+
+            link = getattr(ent, ENTITY_GEOM_PROP, None)
+
+            if not link or link[0] is None:
+                return
+
+            Gui.Selection.clearSelection()
+
+            for s in link[1]:
+                Gui.Selection.addSelection(
+                    link[0].Document.Name, link[0].Name, s
+                )
+
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+    # BULK
+    # --------------------------------------------------------
+
+    def selected_rows(self):
+
+        return sorted(
+            set(i.row() for i in self.table.selectionModel().selectedRows())
+        )
+
+    # --------------------------------------------------------
+
+    def refresh_keep_selection(self, rows):
+        """Redraw table and editor from the document, keep the selection."""
+
+        names = [self.rows[r][0].Name for r in rows if r < len(self.rows)]
+
+        self.refresh_table()
+
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+
+        sm = self.table.selectionModel()
+
+        for r, (ent, mat) in enumerate(self.rows):
+            if ent.Name in names:
+                sm.select(
+                    self.table.model().index(r, 0),
+                    QtCore.QItemSelectionModel.Select
+                    | QtCore.QItemSelectionModel.Rows
+                )
+
+        self.table.blockSignals(False)
+
+    # --------------------------------------------------------
+
+    def copy_to_selected(self):
+
+        if self.dirty:
+            self.save_current()
+
+        rows = self.selected_rows()
+
+        d0 = self.read_editor()
+
+        if d0["mode"] == "geometry":
+            self.status.setText(
+                "Copy is not available for 'normal of edge / face': "
+                "pick the edge for each magnet."
+            )
+            return
+
+        doc = self.doc()
+
+        done = 0
+        skipped = []
+
+        for r in rows:
+
+            ent, mat = self.rows[r]
+
+            obj = find_def_obj(doc, ent)
+
+            d = obj_to_def(obj) if obj is not None else default_def()
+
+            d["mode"] = d0["mode"]
+            d["angle"] = d0["angle"]
+            d["vec"] = list(d0["vec"])
+            d["flip"] = d0["flip"]
+            d["rotation"] = d0["rotation"]
+
+            try:
+                compute_direction(d, ent)
+                save_def(doc, ent, d)
+                done += 1
+            except Exception as e:
+                skipped.append("%s: %s" % (clean_name(ent.Label), e))
+
+        self.refresh_keep_selection(rows)
+
+        self.status.setText(
+            "Settings copied to %d of %d selected row(s)."
+            % (done, len(rows))
+        )
+
+        if not rows:
+            self.status.setText(
+                "Select the magnet rows in the table first (Shift / Ctrl)."
+            )
+
+        if skipped:
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Magnets",
+                "Not copied to:\n" + "\n".join(skipped)
+            )
+
+    # --------------------------------------------------------
+
+    def alternate_selected(self):
+
+        if self.dirty:
+            self.save_current()
+
+        rows = self.selected_rows()
+
+        doc = self.doc()
+
+        d0 = self.read_editor()
+
+        count = 0
+
+        for k, r in enumerate(rows):
+
+            ent, mat = self.rows[r]
+
+            obj = find_def_obj(doc, ent)
+
+            if obj is not None:
+                d = obj_to_def(obj)
+            elif d0["mode"] != "geometry":
+                d = default_def()
+                d["mode"] = d0["mode"]
+                d["angle"] = d0["angle"]
+                d["vec"] = list(d0["vec"])
+                d["rotation"] = d0["rotation"]
+            else:
+                continue
+
+            d["flip"] = (k % 2 == 1)
+
+            try:
+                compute_direction(d, ent)
+            except Exception:
+                continue
+
+            save_def(doc, ent, d)
+
+            count += 1
+
+        self.refresh_keep_selection(rows)
+
+        self.status.setText(
+            "N / S alternated on %d magnet(s) (1st = normal, 2nd = "
+            "flipped, ...)." % count
+        )
+
+    # --------------------------------------------------------
+    # FILES
+    # --------------------------------------------------------
+
+    def write_files(self):
+
+        try:
+
+            if self.dirty:
+                self.save_current()
+
+            self.store_settings()
+
+            folder = os.path.expanduser(self.project_dir.text().strip())
+
+            if not folder:
+                raise RuntimeError("Please set the project folder.")
+
+            mdir, count, undefined, errors = write_magnet_files(
+                self.doc(), folder
+            )
+
+            msg = "%d magnet file(s) + magnetization.json written to:\n%s" \
+                % (count, mdir)
+
+            if undefined:
+                msg += (
+                    "\n\nNo direction defined (skipped): "
+                    + ", ".join(undefined)
+                )
+
+            if errors:
+                msg += "\n\nErrors:\n" + "\n".join(errors)
+
+            self.status.setText(msg.replace("\n", " "))
+
+            QtWidgets.QMessageBox.information(
+                self, "Elmer Magnets", msg
+            )
+
+        except Exception as e:
+
+            QtWidgets.QMessageBox.warning(
+                self, "Elmer Magnets", str(e)
+            )
+
+    # --------------------------------------------------------
+
+    def closeEvent(self, event):
+
+        try:
+
+            if self.dirty:
+                self.save_current()
+
+            self.store_settings()
+
+        except Exception:
+            pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if App.ActiveDocument is None:
+
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Elmer Magnets",
+        "No active document. Open your machine model first."
+    )
+
+else:
+
+    try:
+        Gui._elmer_magnet_dialog.close()
+    except Exception:
+        pass
+
+    Gui._elmer_magnet_dialog = MagnetDialog(Gui.getMainWindow())
+    Gui._elmer_magnet_dialog.show()
