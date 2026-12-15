@@ -1,0 +1,3431 @@
+# -*- coding: utf-8 -*-
+# ElmerParametric.FCMacro
+#
+# Parametric study: runs the same model many times with other values of
+# some parameters, collects the results of every case in numbered files
+# and shows a table, a plot and a CSV file.
+#
+# What can be varied (the geometry is NOT varied: the mesh is shared)
+#   - the '$ name = value' parameters of the Solver macro (current,
+#     angle, speed, frequency ...)
+#   - the value of a circuit component R, L, C, V, I (Excitation macro)
+#   - any 'Key = value' line of the solver settings, the materials, the
+#     magnets, the excitations, the boundaries and the motion
+#
+# How a case is made (the files of the project are never changed)
+#   <project>/studies/<study>/case_001/
+#       a copy of solver/ materials/ excitations/ magnets/ circuits/
+#       boundaries/ motion/ with the new values, case.sif written by the
+#       same code as ElmerWriteRun.FCMacro, the log and the output of
+#       ElmerSolver
+#   <project>/studies/<study>/results/
+#       result_001/              field files (.vtu ...) of case 1
+#       circuit_output_001.dat   scalar files of case 1, with their
+#       circuit_output_001.dat.names   .names file
+#   <project>/studies/<study>/study.json, results.csv
+#       and  case_001/params.json, result.json
+#
+# Needs ElmerWriteRun.FCMacro in the same folder (its case writer is used).
+
+import copy
+import csv
+import difflib
+import itertools
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import FreeCAD as App
+import FreeCADGui as Gui
+
+from PySide import QtWidgets, QtCore, QtGui
+
+try:
+    import numpy as np
+except Exception:       # FreeCAD always has numpy; only for safety
+    np = None
+
+
+# ------------------------------------------------------------
+# CONFIGURATION
+# ------------------------------------------------------------
+
+GROUP_NAME = "ElmerParametric"
+
+SETUP_DIRS = ("solver", "materials", "excitations", "magnets", "circuits",
+              "boundaries", "motion")
+
+# folders whose 'Key = value' lines can be varied
+KEY_DIRS = ("materials", "magnets", "excitations", "boundaries", "motion")
+
+# files of the project folder that a case needs (compiled user solvers)
+ROOT_FILE_EXT = (".so", ".dll", ".dylib", ".f90", ".lib", ".a")
+
+# files of the fields: moved to results/result_NNN/
+FIELD_EXT = (".vtu", ".pvtu", ".vtk", ".vtp", ".pvd", ".ep", ".result")
+
+MAX_CASES = 500
+
+REDUCTIONS = [
+    ("last", "Last value"),
+    ("mean", "Mean"),
+    ("rms", "RMS"),
+    ("max", "Maximum"),
+    ("min", "Minimum"),
+    ("pp", "Peak to peak"),
+    ("ripple", "Ripple % (peak to peak / mean)"),
+    ("absmean", "Mean of the absolute value"),
+    ("first", "First value"),
+]
+
+REDUCTION_NAMES = dict(REDUCTIONS)
+
+
+# ------------------------------------------------------------
+# THE CASE WRITER OF ElmerWriteRun.FCMacro
+# ------------------------------------------------------------
+
+def macro_folders():
+
+    folders = []
+
+    try:
+        folders.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+
+    try:
+        folders.append(App.getUserMacroDir(True))
+    except Exception:
+        pass
+
+    try:
+        mod = os.path.join(App.getUserAppDataDir(), "Mod", "ElmerMachine",
+                           "macros")
+        folders.append(mod)
+    except Exception:
+        pass
+
+    return folders
+
+
+def load_library(filename, tail_marker):
+    """
+    Runs a macro WITHOUT its last part (the part that opens the window)
+    and returns its namespace: functions of the macro can be used.
+    """
+
+    for folder in macro_folders():
+
+        path = os.path.join(folder, filename)
+
+        if not os.path.isfile(path):
+            continue
+
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+
+        cut = src.rfind(tail_marker)
+
+        if cut < 0:
+            raise RuntimeError(
+                "%s: the end of the macro was not found (is it the right "
+                "version?)." % filename
+            )
+
+        # one PySide for both Qt 5 and Qt 6
+        src = src[:cut].replace("PySide" + "6", "PySide")
+
+        ns = {"__name__": "elmer_library", "__file__": path}
+
+        exec(compile(src, path, "exec"), ns)
+
+        return ns
+
+    raise RuntimeError(
+        "%s not found. Put it in the same folder as ElmerParametric.FCMacro."
+        % filename
+    )
+
+
+WR = None
+
+
+def writer():
+    """The functions of ElmerWriteRun.FCMacro (loaded at the first use)."""
+
+    global WR
+
+    if WR is None:
+        WR = load_library("ElmerWriteRun.FCMacro", "\n# RUN\n")
+
+    return WR
+
+
+class StudyError(Exception):
+    """A problem that stops the study (a message for the person)."""
+
+
+# ------------------------------------------------------------
+# SMALL FILE HELPERS
+# ------------------------------------------------------------
+
+def read_text(path):
+
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def write_text(path, text):
+
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def read_json(path, default=None):
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(path, data):
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+# ------------------------------------------------------------
+# VALUES: lists and ranges
+# ------------------------------------------------------------
+
+NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+
+RANGE_N = re.compile(
+    r"^\s*(%s)\s*(?:to|\.\.|:)\s*(%s)\s*(?:in|n|points|pts)\s*(\d+)\s*"
+    r"(?:points|pts)?\s*$" % (NUMBER, NUMBER), re.I
+)
+
+RANGE_STEP = re.compile(
+    r"^\s*(%s)\s*(?:to|\.\.|:)\s*(%s)\s*(?:step|by)\s*(%s)\s*$"
+    % (NUMBER, NUMBER, NUMBER), re.I
+)
+
+
+def fmt_num(x):
+
+    text = "%.10g" % x
+
+    return "0" if text in ("-0", "") else text
+
+
+def split_values(text):
+    """Splits at , ; and new lines, but not inside brackets or quotes."""
+
+    out = []
+    depth = 0
+    quote = False
+    cur = ""
+
+    for ch in text:
+
+        if ch == '"':
+            quote = not quote
+
+        if not quote:
+
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+
+            if ch in ",;\n" and depth == 0:
+
+                if cur.strip():
+                    out.append(cur.strip())
+
+                cur = ""
+                continue
+
+        cur += ch
+
+    if cur.strip():
+        out.append(cur.strip())
+
+    return out
+
+
+def expand_values(text):
+    """
+    '10, 20, 30'            -> ['10', '20', '30']
+    '0 to 90 in 7'          -> 7 points from 0 to 90
+    '0 to 90 step 15'       -> 0, 15, ... 90
+    Other text is kept as it is (expressions, names).
+    """
+
+    out = []
+
+    for tok in split_values(text):
+
+        m = RANGE_N.match(tok)
+
+        if m:
+
+            a, b, n = float(m.group(1)), float(m.group(2)), int(m.group(3))
+
+            if n < 1:
+                raise StudyError("'%s': the number of points must be >= 1."
+                                 % tok)
+
+            if n == 1:
+                out.append(fmt_num(a))
+            else:
+                out.extend(fmt_num(a + (b - a) * k / (n - 1))
+                           for k in range(n))
+
+            continue
+
+        m = RANGE_STEP.match(tok)
+
+        if m:
+
+            a, b, s = (float(m.group(i)) for i in (1, 2, 3))
+
+            if s == 0 or (b - a) * s < 0:
+                raise StudyError("'%s': the step does not lead from the "
+                                 "first to the last value." % tok)
+
+            n = int(math.floor((b - a) / s + 1e-9)) + 1
+
+            out.extend(fmt_num(a + k * s) for k in range(n))
+
+            continue
+
+        out.append(tok)
+
+    return out
+
+
+def make_cases(params, mode):
+    """
+    params: [{'label', 'values': text}]. Returns a list of
+    {label: value text}. Raises StudyError.
+    """
+
+    lists = []
+
+    for p in params:
+
+        values = expand_values(p["values"])
+
+        if not values:
+            raise StudyError("No value for '%s'." % p["label"])
+
+        lists.append(values)
+
+    if not lists:
+        return []
+
+    labels = [p["label"] for p in params]
+
+    if mode == "linked":
+
+        n = max(len(v) for v in lists)
+
+        for p, v in zip(params, lists):
+            if len(v) not in (1, n):
+                raise StudyError(
+                    "Linked values: '%s' has %d values, the others %d "
+                    "(or 1)." % (p["label"], len(v), n)
+                )
+
+        rows = [
+            [v[k] if len(v) > 1 else v[0] for v in lists]
+            for k in range(n)
+        ]
+
+    else:
+
+        total = 1
+
+        for v in lists:
+            total *= len(v)
+
+        if total > MAX_CASES:
+            raise StudyError(
+                "%d cases: too many (the limit is %d). Use fewer values."
+                % (total, MAX_CASES)
+            )
+
+        rows = [list(r) for r in itertools.product(*lists)]
+
+    if len(rows) > MAX_CASES:
+        raise StudyError("%d cases: too many (the limit is %d)."
+                         % (len(rows), MAX_CASES))
+
+    return [dict(zip(labels, r)) for r in rows]
+
+
+def case_tag(n, total):
+
+    return "%0*d" % (max(3, len(str(total))), n)
+
+
+# ------------------------------------------------------------
+# 'Key = value' LINES
+# ------------------------------------------------------------
+
+KEY_LINE = re.compile(r"^(\s*)([A-Za-z][^=!\n]*?)\s*=\s*(.*?)\s*$")
+
+
+def key_lines(text):
+    """[(line number, key, value, occurrence of the key)] of a text."""
+
+    result = []
+    seen = {}
+
+    for n, line in enumerate(text.splitlines()):
+
+        s = line.strip()
+
+        if not s or s[0] in "!$#" or s.lower().startswith("include"):
+            continue
+
+        m = KEY_LINE.match(line)
+
+        if not m:
+            continue
+
+        key = m.group(2).strip()
+
+        k = key.lower()
+        index = seen.get(k, 0)
+        seen[k] = index + 1
+
+        result.append((n, key, m.group(3), index))
+
+    return result
+
+
+def merge_value(old, new):
+    """The new value with the type word of the old one (Real, Integer ...)."""
+
+    v = new.strip()
+
+    if re.match(r"^(real|integer|logical|string|file|variable)\b", v, re.I):
+        return v
+
+    o = old.strip()
+
+    m = re.match(r"^(real|integer|logical|string|file)\b", o, re.I)
+
+    if not m:
+        return v
+
+    word = m.group(1).lower()
+
+    if word == "real":
+        return ("Real " + v) if re.fullmatch(NUMBER, v) else ("Real $ " + v)
+
+    if word in ("integer", "logical"):
+        return m.group(1) + " " + v
+
+    if v.startswith('"'):
+        return m.group(1) + " " + v
+
+    return '%s "%s"' % (m.group(1), v)
+
+
+def set_key_value(text, key, index, value):
+    """Returns (new text, old value). Raises StudyError."""
+
+    for n, k, old, i in key_lines(text):
+
+        if k.lower() == key.lower() and i == index:
+
+            lines = text.split("\n")
+
+            indent = re.match(r"\s*", lines[n]).group(0)
+
+            lines[n] = "%s%s = %s" % (indent, k, merge_value(old, value))
+
+            return "\n".join(lines), old
+
+    raise StudyError("The keyword '%s' (number %d) was not found." %
+                     (key, index + 1))
+
+
+# ------------------------------------------------------------
+# TARGETS: what a parameter changes
+# ------------------------------------------------------------
+
+def target_label(t):
+
+    kind = t["type"]
+
+    if kind in ("param", "circuit"):
+        return t["name"]
+
+    if kind == "solver_key":
+        return "%s.%s" % (t["solver"], t["key"])
+
+    base = os.path.splitext(os.path.basename(t["file"]))[0]
+
+    return "%s.%s" % (base, t["key"])
+
+
+def target_where(t):
+
+    kind = t["type"]
+
+    if kind == "param":
+        return "Solver parameter ($ %s)" % t["name"]
+
+    if kind == "circuit":
+        return "Circuit component %s" % t["name"]
+
+    if kind == "solver_key":
+        return "Solver %s: %s" % (t["solver"], t["key"])
+
+    return "%s: %s" % (t["file"], t["key"])
+
+
+CIRCUIT_LINE = re.compile(
+    r'^(\s*\w+\s*=\s*)([RLCVI])\("([^"]*)",\s*(\d+),\s*(\d+),\s*(.+)\)\s*$'
+)
+
+
+def scan_circuit(project):
+    """[(name, type, pin1, pin2, value text)] of circuits/circuit.py."""
+
+    path = os.path.join(project, "circuits", "circuit.py")
+
+    if not os.path.isfile(path):
+        return []
+
+    out = []
+
+    for line in read_text(path).splitlines():
+
+        m = CIRCUIT_LINE.match(line)
+
+        if m:
+            out.append((m.group(3), m.group(2), int(m.group(4)),
+                        int(m.group(5)), m.group(6).strip()))
+
+    return out
+
+
+def scan_project(project):
+    """What can be varied: a dict of lists of (target, shown text)."""
+
+    found = {"param": [], "circuit": [], "solver_key": [], "file_key": []}
+
+    sol = read_json(os.path.join(project, "solver", "solvers.json"))
+
+    if sol:
+
+        for p in sol.get("parameters", []):
+
+            if p.get("name", "").strip():
+                found["param"].append((
+                    {"type": "param", "name": p["name"]},
+                    "$ %s = %s" % (p["name"], p.get("value", ""))
+                ))
+
+        blocks = [("simulation", sol.get("simulation_lines", ""))]
+
+        for s in sol.get("solvers", []):
+            blocks.append((s["id"], s.get("lines", "")))
+
+        for sid, text in blocks:
+
+            for _n, key, value, index in key_lines(text):
+
+                found["solver_key"].append((
+                    {"type": "solver_key", "solver": sid, "key": key,
+                     "index": index},
+                    "%s: %s = %s" % (sid, key, value)
+                ))
+
+    for name, kind, p1, p2, value in scan_circuit(project):
+
+        found["circuit"].append((
+            {"type": "circuit", "name": name},
+            "%s (%s, pins %d-%d) = %s" % (name, kind, p1, p2, value)
+        ))
+
+    for folder in KEY_DIRS:
+
+        base = os.path.join(project, folder)
+
+        if not os.path.isdir(base):
+            continue
+
+        for fn in sorted(os.listdir(base)):
+
+            if not fn.lower().endswith(".sif"):
+                continue
+
+            rel = folder + "/" + fn
+
+            for _n, key, value, index in key_lines(
+                    read_text(os.path.join(base, fn))):
+
+                found["file_key"].append((
+                    {"type": "file_key", "file": rel, "key": key,
+                     "index": index},
+                    "%s: %s = %s" % (rel, key, value)
+                ))
+
+    return found
+
+
+def base_value(project, t):
+    """Current value of a target (text), '' if not found."""
+
+    try:
+
+        kind = t["type"]
+
+        if kind == "param":
+
+            sol = read_json(os.path.join(project, "solver", "solvers.json"))
+
+            for p in sol["parameters"]:
+                if p["name"] == t["name"]:
+                    return str(p["value"])
+
+        elif kind == "circuit":
+
+            for name, _k, _a, _b, value in scan_circuit(project):
+                if name == t["name"]:
+                    return value
+
+        elif kind == "solver_key":
+
+            sol = read_json(os.path.join(project, "solver", "solvers.json"))
+
+            if t["solver"] == "simulation":
+                text = sol.get("simulation_lines", "")
+            else:
+                text = next(s["lines"] for s in sol["solvers"]
+                            if s["id"] == t["solver"])
+
+            for _n, k, v, i in key_lines(text):
+                if k.lower() == t["key"].lower() and i == t["index"]:
+                    return v
+
+        else:
+
+            text = read_text(os.path.join(project, *t["file"].split("/")))
+
+            for _n, k, v, i in key_lines(text):
+                if k.lower() == t["key"].lower() and i == t["index"]:
+                    return v
+
+    except Exception:
+        pass
+
+    return ""
+
+
+# ------------------------------------------------------------
+# CIRCUITS: R, L, C, V, I values
+# ------------------------------------------------------------
+
+def set_circuit_values(script, values):
+    """circuit.py text with new values {component name: text}."""
+
+    lines = script.split("\n")
+
+    done = set()
+
+    for n, line in enumerate(lines):
+
+        m = CIRCUIT_LINE.match(line)
+
+        if m and m.group(3) in values:
+
+            lines[n] = '%s%s("%s", %s, %s, %s)' % (
+                m.group(1), m.group(2), m.group(3), m.group(4), m.group(5),
+                values[m.group(3)]
+            )
+
+            done.add(m.group(3))
+
+    missing = sorted(set(values) - done)
+
+    if missing:
+        raise StudyError(
+            "Circuit component(s) not found in circuits/circuit.py: %s.\n"
+            "Write the circuits again in the Excitation macro."
+            % ", ".join(missing)
+        )
+
+    return "\n".join(lines)
+
+
+def redirect_output(script, out_path):
+    """circuit.py that writes its definitions to out_path."""
+
+    text, n = re.subn(
+        r"^(\s*)output_file\s*=.*$",
+        lambda m: '%soutput_file = r"%s"' % (m.group(1), out_path),
+        script, flags=re.M
+    )
+
+    if not n:
+        raise StudyError("circuits/circuit.py has no 'output_file' line.")
+
+    return text
+
+
+def run_circuit_script(script, script_path, out_path):
+    """Runs a circuit script; FreeCAD's Python, then the system Python."""
+
+    if os.path.isfile(out_path):
+        os.remove(out_path)
+
+    write_text(script_path, script)
+
+    namespace = {"__name__": "__main__", "__file__": script_path}
+
+    try:
+        exec(compile(script, script_path, "exec"), namespace)
+
+    except SystemExit as e:
+
+        if e.code not in (None, 0):
+            raise StudyError("The circuit script exited with code %s."
+                             % e.code)
+
+    except ImportError:
+
+        exe = shutil.which("python3") or shutil.which("python")
+
+        if not exe:
+            raise StudyError(
+                "The module elmer_circuitbuilder is not available in "
+                "FreeCAD's Python and no system Python was found."
+            )
+
+        r = subprocess.run([exe, script_path], capture_output=True,
+                           text=True)
+
+        if r.returncode != 0:
+            raise StudyError("The circuit script failed:\n" + r.stderr[-800:])
+
+    if not os.path.isfile(out_path):
+        raise StudyError("The circuit script did not write %s." % out_path)
+
+    return read_text(out_path)
+
+
+def apply_line_diff(base_text, new_text, final_text):
+    """
+    The lines that differ between the builder output of the base case
+    (base_text) and of the new case (new_text) are changed in final_text
+    (circuit.definitions after the post-processing of the Excitation
+    macro). Returns (text, number of lines changed).
+    """
+
+    base = base_text.splitlines()
+    new = new_text.splitlines()
+    final = final_text.split("\n")
+    original = list(final)
+
+    sm = difflib.SequenceMatcher(None, [b.rstrip() for b in base],
+                                 [n.rstrip() for n in new], autojunk=False)
+
+    changed = 0
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+
+        if tag == "equal":
+            continue
+
+        if tag != "replace" or (i2 - i1) != (j2 - j1):
+            raise StudyError(
+                "The new value changes the structure of the circuit "
+                "definitions (lines added or removed): this cannot be "
+                "patched. Vary a value that keeps the structure."
+            )
+
+        for k in range(i2 - i1):
+
+            old_line = base[i1 + k].rstrip()
+
+            # k-th time that this line occurs in the builder output
+            nth = sum(1 for b in base[:i1 + k] if b.rstrip() == old_line)
+
+            seen = -1
+            where = None
+
+            for pos, line in enumerate(original):
+
+                if line.rstrip() == old_line:
+
+                    seen += 1
+
+                    if seen == nth:
+                        where = pos
+                        break
+
+            if where is None:
+                raise StudyError(
+                    "A line of the circuit definitions was not found "
+                    "(the post-processed file differs): " + old_line.strip()
+                )
+
+            final[where] = new[j1 + k].rstrip()
+            changed += 1
+
+    return "\n".join(final), changed
+
+
+# ------------------------------------------------------------
+# A CASE
+# ------------------------------------------------------------
+
+def writer_options(settings):
+    """The options of case.sif as in the Write and Run window."""
+
+    return {
+        "circuit_solver": settings.get("circuit_solver", True),
+        "circuit_solver_text": settings.get("circuit_solver_text", ""),
+        "extra_top": settings.get("extra_top", ""),
+        "extra_simulation": settings.get("extra_simulation", ""),
+        "extra_end": settings.get("extra_end", ""),
+    }
+
+
+def prepare_case(project, mesh_dir, case_dir, changes, settings, cache,
+                 stop_check=None):
+    """
+    Makes case_dir: copy of the setup, new values, case.sif.
+    changes: [(target, value text)]. cache: dict kept for the whole study
+    (output of the circuit script of the base case).
+    Returns the warnings of the writer (list of text).
+    """
+
+    if os.path.isdir(case_dir):
+        shutil.rmtree(case_dir)
+
+    os.makedirs(case_dir)
+
+    for d in SETUP_DIRS:
+
+        src = os.path.join(project, d)
+
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(case_dir, d))
+
+    for fn in os.listdir(project):
+
+        full = os.path.join(project, fn)
+
+        if os.path.isfile(full) and \
+                os.path.splitext(fn)[1].lower() in ROOT_FILE_EXT:
+            shutil.copy2(full, os.path.join(case_dir, fn))
+
+    # ---- the new values
+
+    sol_path = os.path.join(case_dir, "solver", "solvers.json")
+
+    sol = read_json(sol_path)
+
+    if sol is None:
+        raise StudyError("solver/solvers.json not found: write the solver "
+                         "settings first (Solver macro).")
+
+    circuit = {}
+    files = {}
+
+    for t, value in changes:
+
+        kind = t["type"]
+
+        if kind == "param":
+
+            for p in sol["parameters"]:
+
+                if p["name"] == t["name"]:
+                    p["value"] = value
+                    break
+
+            else:
+                raise StudyError("Parameter '$ %s' not found in the solver "
+                                 "settings." % t["name"])
+
+        elif kind == "solver_key":
+
+            if t["solver"] == "simulation":
+                sol["simulation_lines"], _ = set_key_value(
+                    sol.get("simulation_lines", ""), t["key"], t["index"],
+                    value)
+            else:
+
+                for s in sol["solvers"]:
+
+                    if s["id"] == t["solver"]:
+                        s["lines"], _ = set_key_value(
+                            s["lines"], t["key"], t["index"], value)
+                        break
+
+                else:
+                    raise StudyError("Solver '%s' not found." % t["solver"])
+
+        elif kind == "file_key":
+
+            path = os.path.join(case_dir, *t["file"].split("/"))
+
+            if not os.path.isfile(path):
+                raise StudyError("%s not found." % t["file"])
+
+            text = files.get(path)
+
+            if text is None:
+                text = read_text(path)
+
+            files[path], _ = set_key_value(text, t["key"], t["index"], value)
+
+        elif kind == "circuit":
+            circuit[t["name"]] = value
+
+    write_json(sol_path, sol)
+
+    for path, text in files.items():
+        write_text(path, text)
+
+    if circuit:
+        patch_circuit(project, case_dir, circuit, cache)
+
+    # ---- case.sif (the writer of ElmerWriteRun.FCMacro)
+
+    wr = writer()
+
+    try:
+        text, rep, _summary = wr["build_case"](
+            case_dir, mesh_dir, writer_options(settings)
+        )
+    except wr["CaseError"] as e:
+        raise StudyError(str(e))
+
+    write_text(os.path.join(case_dir, wr["CASE_FILE"]), text)
+
+    return list(rep.warnings)
+
+
+def patch_circuit(project, case_dir, values, cache):
+    """New R / L / C / V / I values in circuit.definitions of the case."""
+
+    script_path = os.path.join(project, "circuits", "circuit.py")
+    final_path = os.path.join(case_dir, "circuits", "circuit.definitions")
+
+    if not os.path.isfile(script_path) or not os.path.isfile(final_path):
+        raise StudyError(
+            "circuits/circuit.py or circuit.definitions not found: write "
+            "the circuits in the Excitation macro first."
+        )
+
+    script = read_text(script_path)
+
+    work = os.path.join(case_dir, "circuits")
+
+    # builder output of the base case (once per study)
+    if "base" not in cache or cache.get("base_script") != script:
+
+        base_dir = os.path.join(os.path.dirname(case_dir), "_base")
+
+        os.makedirs(base_dir, exist_ok=True)
+
+        out = os.path.join(base_dir, "builder.base")
+
+        cache["base"] = run_circuit_script(
+            redirect_output(script, out),
+            os.path.join(base_dir, "circuit_base.py"), out
+        )
+        cache["base_script"] = script
+
+    out = os.path.join(work, "builder.new")
+
+    new_text = run_circuit_script(
+        redirect_output(set_circuit_values(script, values), out),
+        os.path.join(work, "circuit.py"), out
+    )
+
+    final_text, _changed = apply_line_diff(
+        cache["base"], new_text, read_text(final_path)
+    )
+
+    # no line changed: the value is the one of the base case
+
+    write_text(final_path, final_text)
+
+
+# ------------------------------------------------------------
+# RESULTS OF A CASE
+# ------------------------------------------------------------
+
+def collect_results(case_dir, results_dir, tag, fields):
+    """
+    Field files -> results/result_<tag>/ (moved, or deleted when fields is
+    'delete'); scalar files -> results/<name>_<tag>.dat (+ .names), copied.
+    Returns (number of field files, scalar files).
+    """
+
+    n_fields = 0
+    scalars = []
+
+    os.makedirs(results_dir, exist_ok=True)
+
+    for root, dirs, files in os.walk(case_dir):
+
+        if os.path.abspath(root) == os.path.abspath(case_dir):
+            dirs[:] = [d for d in dirs if d not in SETUP_DIRS]
+
+        for fn in sorted(files):
+
+            full = os.path.join(root, fn)
+
+            low = fn.lower()
+
+            ext = os.path.splitext(low)[1]
+
+            if ext in FIELD_EXT:
+
+                if fields == "delete":
+                    os.remove(full)
+                else:
+
+                    dest_dir = os.path.join(results_dir, "result_" + tag)
+                    os.makedirs(dest_dir, exist_ok=True)
+
+                    shutil.move(full, os.path.join(dest_dir, fn))
+
+                n_fields += 1
+
+            elif ext == ".dat":
+
+                stem = fn[:-4]
+
+                shutil.copy2(full, os.path.join(
+                    results_dir, "%s_%s.dat" % (stem, tag)))
+
+                if os.path.isfile(full + ".names"):
+                    shutil.copy2(full + ".names", os.path.join(
+                        results_dir, "%s_%s.dat.names" % (stem, tag)))
+
+                scalars.append(fn)
+
+    return n_fields, scalars
+
+
+def parse_names(path):
+    """Names of the columns of a .dat.names file."""
+
+    numbered = []
+
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+
+    for ln in lines:
+
+        m = re.match(r"\s*(\d+):\s*(?:res:\s*)?(.+)", ln)
+
+        if m:
+            numbered.append((int(m.group(1)), m.group(2).strip()))
+
+    if numbered:
+        numbered.sort(key=lambda t: t[0])
+        return [label for _, label in numbered]
+
+    names = []
+
+    for ln in lines:
+
+        s = ln.strip()
+
+        if s and not s.startswith("#") and ":" not in s[:3]:
+            names.append(s)
+
+    return names
+
+
+def read_table(dat_path):
+    """(names, rows as a list of float lists) of an Elmer scalar file."""
+
+    names_path = dat_path + ".names"
+
+    if not os.path.isfile(names_path):
+        raise StudyError("%s.names not found." % os.path.basename(dat_path))
+
+    names = parse_names(names_path)
+
+    rows = []
+
+    with open(dat_path, encoding="utf-8", errors="replace") as f:
+
+        for ln in f:
+
+            s = ln.strip()
+
+            if not s or s[0] in "#!%":
+                continue
+
+            try:
+                rows.append([float(t) for t in
+                             s.replace(",", " ").replace(";", " ").split()])
+            except ValueError:
+                continue
+
+    if not rows or not names:
+        raise StudyError("%s: no data." % os.path.basename(dat_path))
+
+    n = len(names)
+
+    # block format of the circuit output: one value, then n values
+    if len(rows) >= 4 and all(
+            len(r) == (1 if i % 2 == 0 else n) for i, r in enumerate(rows)):
+        rows = [r for r in rows if len(r) == n]
+    else:
+
+        widths = {}
+
+        for r in rows:
+            widths[len(r)] = widths.get(len(r), 0) + 1
+
+        width = max(widths, key=lambda w: widths[w])
+
+        if width < n and any(len(r) >= n for r in rows):
+            width = max(len(r) for r in rows if len(r) >= n)
+
+        rows = [r[:width] for r in rows if len(r) >= width]
+
+        if width > n:
+            rows = [r[width - n:] for r in rows]
+        elif width < n:
+            names = names[:width]
+
+    return names, rows
+
+
+def find_column(names, wanted):
+    """Index of a column by name (exact, then unique part)."""
+
+    w = wanted.strip().lower()
+
+    for i, n in enumerate(names):
+        if n.strip().lower() == w:
+            return i
+
+    part = [i for i, n in enumerate(names) if w in n.lower()]
+
+    if len(part) == 1:
+        return part[0]
+
+    if not part:
+        raise StudyError("signal '%s' not found." % wanted)
+
+    raise StudyError("signal '%s' is not unique: %s" % (
+        wanted, ", ".join(names[i] for i in part[:4])))
+
+
+def select_window(t, y, window):
+    """The values of y in the window of the settings."""
+
+    mode = window.get("mode", "all")
+
+    n = len(y)
+
+    if mode == "percent":
+
+        p = max(1.0, min(100.0, float(window.get("percent", 50))))
+
+        k = max(1, int(round(n * p / 100.0)))
+
+        return y[n - k:]
+
+    if mode == "periods":
+
+        if t is None:
+            raise StudyError("no 'time' column for the window of periods.")
+
+        try:
+            f = float(writer()["eval_expression"](
+                str(window.get("freq", "50")), {}))
+        except Exception:
+            raise StudyError("window: frequency '%s' is not a number."
+                             % window.get("freq"))
+
+        if f <= 0:
+            raise StudyError("window: the frequency must be > 0.")
+
+        span = float(window.get("periods", 1)) / f
+
+        t_end = t[-1]
+
+        sel = [v for tv, v in zip(t, y) if tv >= t_end - span - 1e-12]
+
+        return sel if sel else y
+
+    return y
+
+
+def reduce_values(y, how):
+
+    if not y:
+        raise StudyError("no data.")
+
+    n = len(y)
+
+    mean = sum(y) / n
+
+    if how == "last":
+        return y[-1]
+
+    if how == "first":
+        return y[0]
+
+    if how == "mean":
+        return mean
+
+    if how == "rms":
+        return math.sqrt(sum(v * v for v in y) / n)
+
+    if how == "max":
+        return max(y)
+
+    if how == "min":
+        return min(y)
+
+    if how == "pp":
+        return max(y) - min(y)
+
+    if how == "absmean":
+        return sum(abs(v) for v in y) / n
+
+    if how == "ripple":
+
+        if mean == 0:
+            return float("nan")
+
+        return 100.0 * (max(y) - min(y)) / abs(mean)
+
+    raise StudyError("unknown reduction '%s'." % how)
+
+
+def find_data_file(case_dir, name):
+    """case_dir/<name>, or the newest file that starts like it."""
+
+    direct = os.path.join(case_dir, name)
+
+    if os.path.isfile(direct):
+        return direct
+
+    stem = os.path.splitext(name)[0]
+
+    best = None
+
+    for root, dirs, files in os.walk(case_dir):
+
+        if os.path.abspath(root) == os.path.abspath(case_dir):
+            dirs[:] = [d for d in dirs if d not in SETUP_DIRS]
+
+        for fn in files:
+
+            if fn.lower().endswith(".dat") and fn.startswith(stem):
+
+                full = os.path.join(root, fn)
+
+                if best is None or os.path.getmtime(full) > \
+                        os.path.getmtime(best):
+                    best = full
+
+    return best
+
+
+def evaluate_outputs(case_dir, outputs, window):
+    """({label: value}, [error texts]) of the outputs of one case."""
+
+    values = {}
+    errors = []
+    tables = {}
+
+    for o in outputs:
+
+        label = o["label"]
+
+        try:
+
+            path = find_data_file(case_dir, o["file"])
+
+            if path is None:
+                raise StudyError("file %s not found." % o["file"])
+
+            if path not in tables:
+                tables[path] = read_table(path)
+
+            names, rows = tables[path]
+
+            col = find_column(names, o["signal"])
+
+            time_col = None
+
+            for i, n in enumerate(names):
+                if n.strip().lower() == "time":
+                    time_col = i
+                    break
+
+            t = [r[time_col] for r in rows] if time_col is not None else None
+
+            y = [r[col] for r in rows]
+
+            y = select_window(t, y, window)
+
+            values[label] = reduce_values(y, o["reduce"])
+
+        except StudyError as e:
+
+            values[label] = None
+            errors.append("%s: %s" % (label, e))
+
+        except Exception as e:
+
+            values[label] = None
+            errors.append("%s: %s" % (label, e))
+
+    return values, errors
+
+
+def output_label(o):
+
+    return "%s %s" % (o["signal"], o["reduce"])
+
+
+# ------------------------------------------------------------
+# THE STUDY ON DISK
+# ------------------------------------------------------------
+
+def study_dir(project, name):
+
+    return os.path.join(project, "studies", name)
+
+
+def read_all_results(folder):
+    """The result.json of all the cases of a study, sorted by case."""
+
+    out = []
+
+    if not os.path.isdir(folder):
+        return out
+
+    for fn in sorted(os.listdir(folder)):
+
+        if not fn.startswith("case_"):
+            continue
+
+        r = read_json(os.path.join(folder, fn, "result.json"))
+
+        if r:
+            out.append(r)
+
+    out.sort(key=lambda r: r.get("case", 0))
+
+    return out
+
+
+def write_csv(path, results, param_labels, output_labels):
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+
+        w = csv.writer(f)
+
+        w.writerow(["case", "status"] + param_labels + output_labels
+                   + ["seconds"])
+
+        for r in results:
+
+            w.writerow(
+                [r.get("case"), r.get("status")]
+                + [r.get("params", {}).get(p, "") for p in param_labels]
+                + ["" if r.get("values", {}).get(o) is None
+                   else "%.10g" % r["values"][o] for o in output_labels]
+                + [r.get("seconds", "")]
+            )
+
+
+def to_float(text):
+
+    try:
+        return float(text)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------
+# SETTINGS IN THE DOCUMENT
+# ------------------------------------------------------------
+
+def get_group(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is None:
+        grp = doc.addObject("App::DocumentObjectGroup", GROUP_NAME)
+        grp.Label = "Elmer Parametric Study"
+
+    if "Settings" not in grp.PropertiesList:
+        grp.addProperty("App::PropertyString", "Settings", "Elmer",
+                        "Settings (JSON)")
+
+    return grp
+
+
+def load_study(doc):
+
+    grp = doc.getObject(GROUP_NAME)
+
+    if grp is not None and "Settings" in grp.PropertiesList and grp.Settings:
+
+        try:
+            return json.loads(grp.Settings)
+        except Exception:
+            pass
+
+    return {}
+
+
+def new_study():
+
+    return {
+        "name": "study1",
+        "project_dir": "",
+        "mesh_dir": "",
+        "parameters": [],
+        "mode": "grid",
+        "outputs": [],
+        "window": {"mode": "all", "periods": 1, "freq": "50",
+                   "percent": 50},
+        "fields": "move",
+        "parallel": 1,
+        "threads": 0,
+        "skip_done": True,
+    }
+
+
+# ------------------------------------------------------------
+# GUI HELPERS
+# ------------------------------------------------------------
+
+def scrolled(widget):
+
+    area = QtWidgets.QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.NoFrame)
+    area.setWidget(widget)
+
+    return area
+
+
+def fit_window(dialog, w, h, min_w=620, min_h=460):
+
+    dialog.setMinimumSize(min_w, min_h)
+
+    try:
+        screen = QtGui.QGuiApplication.primaryScreen().availableGeometry()
+        w = min(w, int(screen.width() * 0.9))
+        h = min(h, int(screen.height() * 0.88))
+    except Exception:
+        pass
+
+    dialog.resize(w, h)
+
+
+def table_item(text, editable=False):
+
+    it = QtWidgets.QTableWidgetItem(text)
+
+    if not editable:
+        it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+
+    return it
+
+
+# ------------------------------------------------------------
+# DIALOG: pick what to vary
+# ------------------------------------------------------------
+
+CATEGORIES = [
+    ("param", "Solver parameters  ($ name = value)"),
+    ("circuit", "Circuit components  (R, L, C, V, I)"),
+    ("solver_key", "Solver keywords (simulation, solvers)"),
+    ("file_key", "Materials, magnets, excitations, boundaries, motion"),
+]
+
+
+class TargetPicker(QtWidgets.QDialog):
+
+    def __init__(self, parent, found):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("What do you want to vary?")
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText("filter ...")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        lay.addWidget(self.filter)
+
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+
+        for kind, title in CATEGORIES:
+
+            top = QtWidgets.QTreeWidgetItem([
+                "%s   (%d)" % (title, len(found[kind]))])
+
+            self.tree.addTopLevelItem(top)
+
+            for target, text in found[kind]:
+
+                child = QtWidgets.QTreeWidgetItem([text])
+                child.setData(0, QtCore.Qt.UserRole, json.dumps(target))
+                top.addChild(child)
+
+            top.setExpanded(kind in ("param", "circuit"))
+
+        lay.addWidget(self.tree, 1)
+
+        hint = QtWidgets.QLabel(
+            "Tip: put the numbers you want to vary (current, angle, speed) "
+            "in the Solver parameters ($ name = value) and use them in the "
+            "other macros as expressions."
+        )
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        self.tree.itemDoubleClicked.connect(lambda *a: self.accept())
+
+        fit_window(self, 640, 520, 460, 360)
+
+    def apply_filter(self, text):
+
+        text = text.strip().lower()
+
+        for i in range(self.tree.topLevelItemCount()):
+
+            top = self.tree.topLevelItem(i)
+
+            shown = 0
+
+            for j in range(top.childCount()):
+
+                child = top.child(j)
+
+                hide = bool(text) and text not in child.text(0).lower()
+
+                child.setHidden(hide)
+
+                shown += 0 if hide else 1
+
+            if text and shown:
+                top.setExpanded(True)
+
+    def selected_targets(self):
+
+        out = []
+
+        for item in self.tree.selectedItems():
+
+            data = item.data(0, QtCore.Qt.UserRole)
+
+            if data:
+                out.append(json.loads(data))
+
+        return out
+
+
+# ------------------------------------------------------------
+# DIALOG: pick a result
+# ------------------------------------------------------------
+
+def scan_data_files(project):
+    """{file name: [signal names]} of the .dat.names files of the project."""
+
+    found = {}
+
+    base_depth = project.rstrip(os.sep).count(os.sep)
+
+    for root, dirs, files in os.walk(project):
+
+        if root.count(os.sep) - base_depth > 4:
+            dirs[:] = []
+
+        if os.path.basename(root) == "results":
+            continue
+
+        for fn in files:
+
+            if fn.endswith(".dat.names"):
+
+                name = fn[:-6]
+
+                if name in found:
+                    continue
+
+                try:
+                    found[name] = parse_names(os.path.join(root, fn))
+                except Exception:
+                    pass
+
+    return found
+
+
+class OutputPicker(QtWidgets.QDialog):
+
+    def __init__(self, parent, project):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Add results")
+
+        self.files = scan_data_files(project)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        form = QtWidgets.QFormLayout()
+
+        self.file_combo = QtWidgets.QComboBox()
+        self.file_combo.setEditable(True)
+
+        names = sorted(self.files)
+
+        for default in ("circuit_output.dat", "scalar_output.dat"):
+            if default not in names:
+                names.append(default)
+
+        self.file_combo.addItems(names)
+        self.file_combo.currentTextChanged.connect(self.fill_signals)
+
+        form.addRow("Data file:", self.file_combo)
+
+        lay.addLayout(form)
+
+        row = QtWidgets.QHBoxLayout()
+
+        left = QtWidgets.QVBoxLayout()
+        left.addWidget(QtWidgets.QLabel("Signals (select one or more):"))
+
+        self.signals = QtWidgets.QListWidget()
+        self.signals.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+        left.addWidget(self.signals)
+
+        self.extra = QtWidgets.QLineEdit()
+        self.extra.setPlaceholderText(
+            "or type a signal name (the part of the name is enough)")
+        left.addWidget(self.extra)
+
+        right = QtWidgets.QVBoxLayout()
+        right.addWidget(QtWidgets.QLabel("What to take (select one or more):"))
+
+        self.reductions = QtWidgets.QListWidget()
+        self.reductions.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+
+        for key, text in REDUCTIONS:
+
+            it = QtWidgets.QListWidgetItem(text)
+            it.setData(QtCore.Qt.UserRole, key)
+            self.reductions.addItem(it)
+
+        self.reductions.setCurrentRow(1)
+        right.addWidget(self.reductions)
+
+        row.addLayout(left, 3)
+        row.addLayout(right, 2)
+
+        lay.addLayout(row, 1)
+
+        if not self.files:
+
+            note = QtWidgets.QLabel(
+                "No .dat.names file found in the project yet: run the model "
+                "once to see the signals, or type the signal name.")
+            note.setWordWrap(True)
+            lay.addWidget(note)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        self.fill_signals()
+
+        fit_window(self, 640, 480, 460, 360)
+
+    def fill_signals(self, *args):
+
+        self.signals.clear()
+
+        for s in self.files.get(self.file_combo.currentText().strip(), []):
+            self.signals.addItem(s)
+
+    def result_items(self):
+        """[{'label','file','signal','reduce'}]"""
+
+        file = self.file_combo.currentText().strip()
+
+        sigs = [i.text() for i in self.signals.selectedItems()]
+
+        if self.extra.text().strip():
+            sigs.append(self.extra.text().strip())
+
+        reds = [i.data(QtCore.Qt.UserRole)
+                for i in self.reductions.selectedItems()]
+
+        out = []
+
+        for s in sigs:
+            for r in reds:
+
+                o = {"file": file, "signal": s, "reduce": r}
+                o["label"] = output_label(o)
+                out.append(o)
+
+        return out
+
+
+# ------------------------------------------------------------
+# THE WINDOW
+# ------------------------------------------------------------
+
+STATUS_COLORS = {
+    "pending": None,
+    "running": "#c9e4ff",
+    "ok": "#d4f0d4",
+    "skipped": "#e6e6e6",
+    "failed": "#f6c9c9",
+    "stopped": "#f6e2b8",
+}
+
+
+class ParametricDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=None):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Elmer Parametric Study")
+
+        self.doc = App.ActiveDocument
+
+        st = new_study()
+        st.update(load_study(self.doc))
+        st["window"] = dict(new_study()["window"], **st.get("window", {}))
+
+        self.study = st
+
+        # settings of the Write and Run macro (project, mesh, solver)
+        self.wr_settings = {}
+        self.cases = []
+        self.queue = []
+        self.running = {}
+        self.stopping = False
+        self.cache = {}
+        self.t_start = 0.0
+        self.durations = []
+        self.canvas = None
+
+        try:
+            wr = writer()
+            self.wr_settings = wr["load_settings"](self.doc)
+            default_project = wr["default_project_dir"](self.doc)
+        except Exception as e:
+            self.wr_settings = {}
+            default_project = os.path.expanduser("~/ElmerProjects")
+            self.load_error = str(e)
+        else:
+            self.load_error = ""
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        title = QtWidgets.QLabel("Elmer Parametric Study")
+        title.setStyleSheet("font-size:18px;font-weight:bold;")
+        layout.addWidget(title)
+
+        grid = QtWidgets.QGridLayout()
+
+        grid.addWidget(QtWidgets.QLabel("Project folder:"), 0, 0)
+
+        self.project_dir = QtWidgets.QLineEdit(
+            st.get("project_dir") or self.wr_settings.get("project_dir")
+            or default_project
+        )
+        self.project_dir.editingFinished.connect(self.project_changed)
+
+        b = QtWidgets.QPushButton("Browse")
+        b.clicked.connect(lambda: self.browse_dir(self.project_dir))
+
+        grid.addWidget(self.project_dir, 0, 1)
+        grid.addWidget(b, 0, 2)
+
+        grid.addWidget(QtWidgets.QLabel("Mesh folder:"), 1, 0)
+
+        self.mesh_dir = QtWidgets.QLineEdit(
+            st.get("mesh_dir") or self.wr_settings.get("mesh_dir", ""))
+        self.mesh_dir.setPlaceholderText(
+            "default: <project>/ElmerMesh/im (the folder with mesh.names)")
+        self.mesh_dir.editingFinished.connect(self.save_study)
+
+        b = QtWidgets.QPushButton("Browse")
+        b.clicked.connect(lambda: self.browse_dir(self.mesh_dir))
+
+        grid.addWidget(self.mesh_dir, 1, 1)
+        grid.addWidget(b, 1, 2)
+
+        grid.addWidget(QtWidgets.QLabel("Study name:"), 2, 0)
+
+        self.name_edit = QtWidgets.QLineEdit(st.get("name", "study1"))
+        self.name_edit.editingFinished.connect(self.name_changed)
+
+        grid.addWidget(self.name_edit, 2, 1)
+
+        grid.setColumnStretch(1, 1)
+
+        layout.addLayout(grid)
+
+        self.tabs = QtWidgets.QTabWidget()
+
+        self.tabs.addTab(scrolled(self.build_params_tab()), "Parameters")
+        self.tabs.addTab(scrolled(self.build_cases_tab()), "Combinations")
+        self.tabs.addTab(scrolled(self.build_outputs_tab()), "Results to read")
+        self.tabs.addTab(scrolled(self.build_run_tab()), "Run")
+        self.tabs.addTab(scrolled(self.build_results_tab()), "Results")
+
+        layout.addWidget(self.tabs, 1)
+
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFixedHeight(100)
+
+        layout.addWidget(self.log)
+
+        if self.load_error:
+            self.log_line("ERROR: " + self.load_error, "#c03030")
+
+        for p in st.get("parameters", []):
+            self.add_param_row(p["target"], p["label"], p.get("values", ""),
+                               p.get("base", ""))
+
+        self.refresh_outputs()
+        self.update_cases()
+        self.refresh_results()
+
+        self._in_pump = False
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+
+        fit_window(self, 980, 720)
+
+    # ========================================================
+    # small things
+    # ========================================================
+
+    def log_line(self, text, color=None):
+
+        if color:
+            self.log.appendHtml(
+                '<span style="color:%s;">%s</span>'
+                % (color, text.replace("&", "&amp;").replace("<", "&lt;"))
+            )
+        else:
+            self.log.appendPlainText(text)
+
+    def browse_dir(self, edit):
+
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Select folder", edit.text() or os.path.expanduser("~"))
+
+        if folder:
+            edit.setText(folder)
+            self.project_changed()
+
+    def project(self):
+
+        folder = os.path.expanduser(self.project_dir.text().strip())
+
+        if not folder:
+            raise StudyError("Please set the project folder.")
+
+        return folder
+
+    def mesh_folder(self):
+
+        text = os.path.expanduser(self.mesh_dir.text().strip())
+
+        if text:
+            return text
+
+        return os.path.join(self.project(), "ElmerMesh", "im")
+
+    def study_name(self):
+
+        name = re.sub(r"[^\w.\- ]+", "_", self.name_edit.text().strip())
+
+        return name.strip() or "study1"
+
+    def study_folder(self):
+
+        return study_dir(self.project(), self.study_name())
+
+    def project_changed(self):
+
+        self.save_study()
+        self.refresh_results()
+
+    def name_changed(self):
+
+        self.save_study()
+        self.refresh_results()
+
+    # ========================================================
+    # settings
+    # ========================================================
+
+    def collect_study(self):
+
+        st = self.study
+
+        st["name"] = self.study_name()
+        st["project_dir"] = self.project_dir.text().strip()
+        st["mesh_dir"] = self.mesh_dir.text().strip()
+
+        self.sync_params()
+
+        st["mode"] = "linked" if self.linked_radio.isChecked() else "grid"
+
+        st["window"] = {
+            "mode": self.window_combo.currentData(),
+            "periods": self.periods_spin.value(),
+            "freq": self.freq_edit.text().strip() or "50",
+            "percent": self.percent_spin.value(),
+        }
+
+        st["fields"] = "delete" if self.fields_delete.isChecked() else "move"
+        st["parallel"] = self.parallel_spin.value()
+        st["threads"] = self.threads_spin.value()
+        st["skip_done"] = self.skip_check.isChecked()
+
+        return st
+
+    def save_study(self, *args):
+
+        try:
+
+            st = self.collect_study()
+
+            grp = get_group(App.ActiveDocument)
+            grp.Settings = json.dumps(st)
+
+        except Exception:
+            pass
+
+    # ========================================================
+    # tab: parameters
+    # ========================================================
+
+    def build_params_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        info = QtWidgets.QLabel(
+            "Choose what to vary and the values to test. Values: a list "
+            "'10, 20, 30', or a range '0 to 90 in 7' (7 points) or "
+            "'0 to 90 step 15'. The mesh is the same for all the cases."
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        self.ptable = QtWidgets.QTableWidget(0, 5)
+        self.ptable.setHorizontalHeaderLabels(
+            ["Name", "What it changes", "Base value", "Values", "Count"])
+        self.ptable.horizontalHeader().setStretchLastSection(False)
+        self.ptable.horizontalHeader().setSectionResizeMode(
+            3, QtWidgets.QHeaderView.Stretch)
+        self.ptable.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeToContents)
+        self.ptable.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows)
+        self.ptable.cellChanged.connect(self.param_cell_changed)
+
+        lay.addWidget(self.ptable, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        add = QtWidgets.QPushButton("Add parameter ...")
+        add.clicked.connect(self.add_params)
+
+        rem = QtWidgets.QPushButton("Remove")
+        rem.clicked.connect(self.remove_param)
+
+        reload_ = QtWidgets.QPushButton("Reload base values")
+        reload_.clicked.connect(self.reload_base)
+
+        row.addWidget(add)
+        row.addWidget(rem)
+        row.addWidget(reload_)
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        self.params = []        # [{'target','base'}] like the rows
+
+        return page
+
+    def add_param_row(self, target, label, values, base):
+
+        self.ptable.blockSignals(True)
+
+        r = self.ptable.rowCount()
+        self.ptable.insertRow(r)
+
+        self.ptable.setItem(r, 0, table_item(label, True))
+        self.ptable.setItem(r, 1, table_item(target_where(target)))
+        self.ptable.setItem(r, 2, table_item(base))
+        self.ptable.setItem(r, 3, table_item(values, True))
+        self.ptable.setItem(r, 4, table_item(""))
+
+        self.params.append({"target": target, "base": base})
+
+        self.ptable.blockSignals(False)
+
+        self.update_count(r)
+
+    def add_params(self):
+
+        try:
+            found = scan_project(self.project())
+        except StudyError as e:
+            QtWidgets.QMessageBox.warning(self, "Parametric study", str(e))
+            return
+
+        if not any(found.values()):
+            QtWidgets.QMessageBox.warning(
+                self, "Parametric study",
+                "Nothing to vary in %s.\n\nWrite the setup with the Solver, "
+                "Materials, Magnets and Excitation macros first."
+                % self.project())
+            return
+
+        dlg = TargetPicker(self, found)
+
+        if not dlg.exec():
+            return
+
+        used = {json.dumps(p["target"], sort_keys=True) for p in self.params}
+
+        labels = {self.ptable.item(r, 0).text()
+                  for r in range(self.ptable.rowCount())}
+
+        for t in dlg.selected_targets():
+
+            if json.dumps(t, sort_keys=True) in used:
+                continue
+
+            label = target_label(t)
+
+            k = 2
+
+            while label in labels:
+                label = "%s (%d)" % (target_label(t), k)
+                k += 1
+
+            labels.add(label)
+
+            base = base_value(self.project(), t)
+
+            self.add_param_row(t, label, base, base)
+
+        self.update_cases()
+        self.save_study()
+
+    def remove_param(self):
+
+        rows = sorted({i.row() for i in self.ptable.selectedItems()},
+                      reverse=True)
+
+        for r in rows:
+            self.ptable.removeRow(r)
+            del self.params[r]
+
+        self.update_cases()
+        self.save_study()
+
+    def reload_base(self):
+
+        try:
+            project = self.project()
+        except StudyError:
+            return
+
+        self.ptable.blockSignals(True)
+
+        for r, p in enumerate(self.params):
+
+            p["base"] = base_value(project, p["target"])
+            self.ptable.item(r, 2).setText(p["base"])
+
+        self.ptable.blockSignals(False)
+
+    def param_cell_changed(self, row, col):
+
+        if col in (0, 3):
+
+            self.update_count(row)
+            self.update_cases()
+            self.save_study()
+
+    def update_count(self, row):
+
+        item = self.ptable.item(row, 3)
+
+        if item is None:
+            return
+
+        try:
+            n = str(len(expand_values(item.text())))
+        except StudyError:
+            n = "?"
+
+        self.ptable.blockSignals(True)
+        self.ptable.item(row, 4).setText(n)
+        self.ptable.blockSignals(False)
+
+    def sync_params(self):
+        """st['parameters'] from the table."""
+
+        out = []
+
+        labels = set()
+
+        for r, p in enumerate(self.params):
+
+            label = self.ptable.item(r, 0).text().strip() or "p%d" % (r + 1)
+
+            while label in labels:
+                label += "_"
+
+            labels.add(label)
+
+            out.append({
+                "target": p["target"],
+                "label": label,
+                "base": p["base"],
+                "values": self.ptable.item(r, 3).text(),
+            })
+
+        self.study["parameters"] = out
+
+        return out
+
+    # ========================================================
+    # tab: combinations
+    # ========================================================
+
+    def build_cases_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.grid_radio = QtWidgets.QRadioButton(
+            "All combinations (grid)")
+        self.linked_radio = QtWidgets.QRadioButton(
+            "Linked: the 1st value of each list, then the 2nd ...")
+
+        if self.study.get("mode") == "linked":
+            self.linked_radio.setChecked(True)
+        else:
+            self.grid_radio.setChecked(True)
+
+        self.grid_radio.toggled.connect(self.update_cases)
+        self.grid_radio.toggled.connect(self.save_study)
+
+        row.addWidget(self.grid_radio)
+        row.addWidget(self.linked_radio)
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        self.cases_label = QtWidgets.QLabel("")
+        self.cases_label.setWordWrap(True)
+        lay.addWidget(self.cases_label)
+
+        self.ctable = QtWidgets.QTableWidget(0, 0)
+        self.ctable.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers)
+
+        lay.addWidget(self.ctable, 1)
+
+        return page
+
+    def update_cases(self, *args):
+
+        params = self.sync_params()
+
+        try:
+            cases = make_cases(params, "linked"
+                               if self.linked_radio.isChecked() else "grid")
+            error = ""
+        except StudyError as e:
+            cases = []
+            error = str(e)
+
+        labels = [p["label"] for p in params]
+
+        self.ctable.setRowCount(0)
+        self.ctable.setColumnCount(len(labels) + 1)
+        self.ctable.setHorizontalHeaderLabels(["Case"] + labels)
+
+        for n, c in enumerate(cases, start=1):
+
+            r = self.ctable.rowCount()
+            self.ctable.insertRow(r)
+
+            self.ctable.setItem(r, 0, table_item(
+                case_tag(n, len(cases))))
+
+            for k, label in enumerate(labels, start=1):
+                self.ctable.setItem(r, k, table_item(c[label]))
+
+        if error:
+            text = "<span style='color:#c03030;'>%s</span>" % error
+        elif not params:
+            text = "No parameter yet: add one in the tab Parameters."
+        else:
+            text = "%d case(s)." % len(cases)
+
+            if self.durations:
+                avg = sum(self.durations) / len(self.durations)
+                par = max(1, self.parallel_spin.value()) \
+                    if hasattr(self, "parallel_spin") else 1
+                text += "  Estimated time (like the last cases): %s." \
+                    % writer()["format_time"](avg * len(cases) / par)
+
+        self.cases_label.setText(text)
+
+        self.save_cases_cache = cases
+
+    # ========================================================
+    # tab: results to read
+    # ========================================================
+
+    def build_outputs_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        info = QtWidgets.QLabel(
+            "Which numbers to take from the scalar files of every case "
+            "(circuit_output.dat, scalar_output.dat ...). The files are "
+            "also kept, numbered, in the results folder of the study."
+        )
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        self.otable = QtWidgets.QTableWidget(0, 4)
+        self.otable.setHorizontalHeaderLabels(
+            ["Name", "File", "Signal", "What"])
+        self.otable.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.Stretch)
+        self.otable.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows)
+        self.otable.cellChanged.connect(self.output_cell_changed)
+
+        lay.addWidget(self.otable, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        add = QtWidgets.QPushButton("Add results ...")
+        add.clicked.connect(self.add_outputs)
+
+        rem = QtWidgets.QPushButton("Remove")
+        rem.clicked.connect(self.remove_output)
+
+        row.addWidget(add)
+        row.addWidget(rem)
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        box = QtWidgets.QGroupBox("Part of the time that is used")
+        form = QtWidgets.QGridLayout(box)
+
+        self.window_combo = QtWidgets.QComboBox()
+        self.window_combo.addItem("All the rows", "all")
+        self.window_combo.addItem("The last N periods", "periods")
+        self.window_combo.addItem("The last X % of the rows", "percent")
+
+        w = self.study["window"]
+
+        self.window_combo.setCurrentIndex(
+            max(0, self.window_combo.findData(w.get("mode", "all"))))
+
+        self.periods_spin = QtWidgets.QDoubleSpinBox()
+        self.periods_spin.setRange(0.01, 1000)
+        self.periods_spin.setValue(float(w.get("periods", 1)))
+
+        self.freq_edit = QtWidgets.QLineEdit(str(w.get("freq", "50")))
+        self.freq_edit.setMaximumWidth(90)
+
+        self.percent_spin = QtWidgets.QDoubleSpinBox()
+        self.percent_spin.setRange(1, 100)
+        self.percent_spin.setValue(float(w.get("percent", 50)))
+
+        form.addWidget(QtWidgets.QLabel("Use:"), 0, 0)
+        form.addWidget(self.window_combo, 0, 1)
+        form.addWidget(QtWidgets.QLabel("N ="), 0, 2)
+        form.addWidget(self.periods_spin, 0, 3)
+        form.addWidget(QtWidgets.QLabel("at f (Hz) ="), 0, 4)
+        form.addWidget(self.freq_edit, 0, 5)
+        form.addWidget(QtWidgets.QLabel("X % ="), 0, 6)
+        form.addWidget(self.percent_spin, 0, 7)
+        form.setColumnStretch(8, 1)
+
+        for wdg in (self.window_combo,):
+            wdg.currentIndexChanged.connect(self.save_study)
+
+        self.periods_spin.valueChanged.connect(self.save_study)
+        self.percent_spin.valueChanged.connect(self.save_study)
+        self.freq_edit.editingFinished.connect(self.save_study)
+
+        lay.addWidget(box)
+
+        fbox = QtWidgets.QGroupBox("Field files (.vtu ...) of every case")
+
+        frow = QtWidgets.QHBoxLayout(fbox)
+
+        self.fields_move = QtWidgets.QRadioButton(
+            "Keep them: results/result_NNN/")
+        self.fields_delete = QtWidgets.QRadioButton(
+            "Delete them (scalars only: saves disk space)")
+
+        if self.study.get("fields") == "delete":
+            self.fields_delete.setChecked(True)
+        else:
+            self.fields_move.setChecked(True)
+
+        self.fields_move.toggled.connect(self.save_study)
+
+        frow.addWidget(self.fields_move)
+        frow.addWidget(self.fields_delete)
+        frow.addStretch(1)
+
+        lay.addWidget(fbox)
+
+        return page
+
+    def refresh_outputs(self):
+
+        self.otable.blockSignals(True)
+        self.otable.setRowCount(0)
+
+        for o in self.study.get("outputs", []):
+
+            r = self.otable.rowCount()
+            self.otable.insertRow(r)
+
+            self.otable.setItem(r, 0, table_item(o["label"], True))
+            self.otable.setItem(r, 1, table_item(o["file"]))
+            self.otable.setItem(r, 2, table_item(o["signal"]))
+            self.otable.setItem(r, 3, table_item(
+                REDUCTION_NAMES.get(o["reduce"], o["reduce"])))
+
+        self.otable.blockSignals(False)
+
+    def add_outputs(self):
+
+        try:
+            project = self.project()
+        except StudyError as e:
+            QtWidgets.QMessageBox.warning(self, "Parametric study", str(e))
+            return
+
+        dlg = OutputPicker(self, project)
+
+        if not dlg.exec():
+            return
+
+        have = {(o["file"], o["signal"], o["reduce"])
+                for o in self.study["outputs"]}
+
+        labels = {o["label"] for o in self.study["outputs"]}
+
+        for o in dlg.result_items():
+
+            if (o["file"], o["signal"], o["reduce"]) in have:
+                continue
+
+            label = o["label"]
+
+            k = 2
+
+            while label in labels:
+                label = "%s (%d)" % (o["label"], k)
+                k += 1
+
+            o["label"] = label
+            labels.add(label)
+
+            self.study["outputs"].append(o)
+
+        self.refresh_outputs()
+        self.save_study()
+        self.refresh_results()
+
+    def remove_output(self):
+
+        rows = sorted({i.row() for i in self.otable.selectedItems()},
+                      reverse=True)
+
+        for r in rows:
+            del self.study["outputs"][r]
+
+        self.refresh_outputs()
+        self.save_study()
+        self.refresh_results()
+
+    def output_cell_changed(self, row, col):
+
+        if col == 0 and row < len(self.study["outputs"]):
+
+            self.study["outputs"][row]["label"] = \
+                self.otable.item(row, 0).text().strip() or "result%d" % row
+            self.save_study()
+
+    # ========================================================
+    # tab: run
+    # ========================================================
+
+    def build_run_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        wr_note = QtWidgets.QLabel(
+            "ElmerSolver and the options of case.sif are those of the "
+            "Write and Run macro (open it once and set them there)."
+        )
+        wr_note.setWordWrap(True)
+        lay.addWidget(wr_note)
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(QtWidgets.QLabel("Cases at the same time:"))
+
+        self.parallel_spin = QtWidgets.QSpinBox()
+        self.parallel_spin.setRange(1, 64)
+        self.parallel_spin.setValue(int(self.study.get("parallel", 1)))
+        self.parallel_spin.valueChanged.connect(self.save_study)
+        self.parallel_spin.valueChanged.connect(self.update_cases)
+
+        row.addWidget(self.parallel_spin)
+
+        row.addWidget(QtWidgets.QLabel("Threads per case (0 = default):"))
+
+        self.threads_spin = QtWidgets.QSpinBox()
+        self.threads_spin.setRange(0, 256)
+        self.threads_spin.setValue(int(self.study.get("threads", 0)))
+        self.threads_spin.valueChanged.connect(self.save_study)
+
+        row.addWidget(self.threads_spin)
+
+        self.skip_check = QtWidgets.QCheckBox(
+            "Skip the cases already done (same values)")
+        self.skip_check.setChecked(bool(self.study.get("skip_done", True)))
+        self.skip_check.stateChanged.connect(self.save_study)
+
+        row.addWidget(self.skip_check)
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.prepare_button = QtWidgets.QPushButton("Prepare cases only")
+        self.prepare_button.setToolTip(
+            "Writes the folders and case.sif of all the cases, without "
+            "running ElmerSolver (to check them).")
+        self.prepare_button.clicked.connect(lambda: self.start_study(False))
+
+        self.run_button = QtWidgets.QPushButton("Run the study")
+        self.run_button.clicked.connect(lambda: self.start_study(True))
+
+        self.stop_button = QtWidgets.QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop_study)
+
+        row.addWidget(self.prepare_button)
+        row.addWidget(self.run_button)
+        row.addWidget(self.stop_button)
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        lay.addWidget(self.progress)
+
+        self.progress_label = QtWidgets.QLabel("")
+        self.progress_label.setWordWrap(True)
+        lay.addWidget(self.progress_label)
+
+        self.rtable = QtWidgets.QTableWidget(0, 4)
+        self.rtable.setHorizontalHeaderLabels(
+            ["Case", "Values", "State", "Time"])
+        self.rtable.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.Stretch)
+        self.rtable.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers)
+
+        lay.addWidget(self.rtable, 1)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def set_state(self, i, text, status, seconds=None):
+
+        c = self.cases[i]
+
+        c["status"] = status
+
+        r = i
+
+        if r >= self.rtable.rowCount():
+            return
+
+        self.rtable.item(r, 2).setText(text)
+
+        if seconds is not None:
+            self.rtable.item(r, 3).setText(
+                writer()["format_time"](seconds))
+
+        color = STATUS_COLORS.get(status)
+
+        for col in range(4):
+
+            item = self.rtable.item(r, col)
+
+            if color:
+                item.setBackground(QtGui.QBrush(QtGui.QColor(color)))
+            else:
+                item.setBackground(QtGui.QBrush())
+
+    def check_study(self):
+        """Returns (study, cases). Raises StudyError."""
+
+        st = self.collect_study()
+
+        self.save_study()
+
+        if not st["parameters"]:
+            raise StudyError("Add at least one parameter.")
+
+        for p in st["parameters"]:
+            if not expand_values(p["values"]):
+                raise StudyError("No value for '%s'." % p["label"])
+
+        cases = make_cases(st["parameters"], st["mode"])
+
+        if not cases:
+            raise StudyError("No case.")
+
+        if not os.path.isdir(self.project()):
+            raise StudyError("Project folder not found: %s" % self.project())
+
+        mesh = self.mesh_folder()
+
+        if not os.path.isfile(os.path.join(mesh, "mesh.names")):
+            raise StudyError(
+                "mesh.names not found in:\n%s\n\nGenerate the mesh first "
+                "(or set the mesh folder)." % mesh)
+
+        return st, cases
+
+    def start_study(self, run):
+
+        if self.running:
+            return
+
+        try:
+
+            st, values = self.check_study()
+
+            folder = self.study_folder()
+
+            os.makedirs(folder, exist_ok=True)
+
+            write_json(os.path.join(folder, "study.json"), st)
+
+            exe = self.solver_program()
+
+        except StudyError as e:
+
+            self.log_line("ERROR: " + str(e), "#c03030")
+            QtWidgets.QMessageBox.warning(self, "Parametric study", str(e))
+            return
+
+        except Exception as e:
+
+            self.log_line("ERROR: %s" % e, "#c03030")
+            QtWidgets.QMessageBox.critical(
+                self, "Parametric study", "Unexpected error: %s" % e)
+            return
+
+        self.run_flag = run
+        self.exe = exe
+        self.stopping = False
+        self.cache = {}
+        self.durations = []
+        self.t_start = time.time()
+
+        n = len(values)
+
+        self.cases = []
+
+        self.rtable.setRowCount(0)
+
+        for k, v in enumerate(values, start=1):
+
+            tag = case_tag(k, n)
+
+            self.cases.append({
+                "n": k,
+                "tag": tag,
+                "dir": os.path.join(folder, "case_" + tag),
+                "params": v,
+                "status": "pending",
+                "proc": None,
+                "buffer": "",
+                "tail": [],
+                "t0": 0.0,
+                "total": None,
+            })
+
+            r = self.rtable.rowCount()
+            self.rtable.insertRow(r)
+
+            self.rtable.setItem(r, 0, table_item("case_" + tag))
+            self.rtable.setItem(r, 1, table_item(
+                ", ".join("%s = %s" % (a, b) for a, b in v.items())))
+            self.rtable.setItem(r, 2, table_item("waiting"))
+            self.rtable.setItem(r, 3, table_item(""))
+
+        self.queue = list(range(n))
+        self.done_count = 0
+
+        self.progress.setRange(0, n)
+        self.progress.setValue(0)
+
+        self.log_line("-" * 60)
+        self.log_line("Study '%s': %d case(s) in %s"
+                      % (self.study_name(), n, folder))
+
+        self.set_running(True)
+
+        self.timer.start(1000)
+
+        self.pump()
+
+    def solver_program(self):
+
+        text = self.wr_settings.get("solver_exe", "").strip()
+
+        if not text:
+
+            try:
+                prefs = App.ParamGet(
+                    "User parameter:BaseApp/Preferences/Macros/ElmerWriteRun")
+                text = prefs.GetString("SolverExe", "").strip()
+            except Exception:
+                text = ""
+
+        return text or "ElmerSolver"
+
+    def set_running(self, on):
+
+        self.run_button.setEnabled(not on)
+        self.prepare_button.setEnabled(not on)
+        self.stop_button.setEnabled(on)
+
+    # --------------------------------------------------------
+
+    def pump(self):
+        """Starts cases while there is room; ends the study."""
+
+        if self._in_pump:
+            return
+
+        self._in_pump = True
+
+        try:
+
+            limit = self.parallel_spin.value() if self.run_flag else 1
+
+            while self.queue and len(self.running) < limit \
+                    and not self.stopping:
+
+                i = self.queue.pop(0)
+
+                self.start_case(i)
+
+        finally:
+            self._in_pump = False
+
+        if not self.queue and not self.running:
+            self.finish_study()
+
+    def case_files_match(self, c):
+        """True if the case was done before with the same values."""
+
+        r = read_json(os.path.join(c["dir"], "result.json"))
+
+        return bool(r and r.get("status") == "ok"
+                    and r.get("params") == c["params"])
+
+    def start_case(self, i):
+
+        c = self.cases[i]
+
+        st = self.study
+
+        try:
+
+            if self.skip_check.isChecked() and self.run_flag \
+                    and self.case_files_match(c):
+
+                self.set_state(i, "skipped (done)", "skipped")
+                self.case_finished(i)
+                return
+
+            self.set_state(i, "writing ...", "running")
+
+            QtWidgets.QApplication.processEvents()
+
+            changes = [(p["target"], c["params"][p["label"]])
+                       for p in st["parameters"]]
+
+            warnings = prepare_case(
+                self.project(), self.mesh_folder(), c["dir"], changes,
+                self.wr_settings, self.cache
+            )
+
+            write_json(os.path.join(c["dir"], "params.json"), {
+                "case": c["n"], "params": c["params"],
+                "targets": [t for t, _v in changes],
+            })
+
+            for w in warnings:
+                self.log_line("case_%s: WARNING: %s" % (c["tag"], w),
+                              "#c07000")
+
+            if not self.run_flag:
+
+                self.set_state(i, "prepared", "ok")
+                self.case_finished(i)
+                return
+
+            self.launch(i)
+
+        except StudyError as e:
+
+            self.fail_case(i, str(e))
+
+        except Exception as e:
+
+            self.fail_case(i, "unexpected error: %s" % e)
+
+    def fail_case(self, i, text):
+
+        c = self.cases[i]
+
+        self.log_line("case_%s: ERROR: %s" % (c["tag"], text), "#c03030")
+
+        self.set_state(i, "failed: " + text.splitlines()[0][:80], "failed")
+
+        if os.path.isdir(c["dir"]):
+
+            write_json(os.path.join(c["dir"], "result.json"), {
+                "case": c["n"], "status": "failed", "params": c["params"],
+                "values": {}, "errors": [text], "seconds": 0,
+            })
+
+        self.case_finished(i)
+
+    def launch(self, i):
+
+        c = self.cases[i]
+
+        wr = writer()
+
+        case_text = read_text(os.path.join(c["dir"], wr["CASE_FILE"]))
+
+        c["total"] = wr["total_timesteps"](case_text)
+
+        proc = QtCore.QProcess(self)
+        proc.setWorkingDirectory(c["dir"])
+        proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+
+        threads = self.threads_spin.value()
+
+        if threads > 0:
+            env.insert("OMP_NUM_THREADS", str(threads))
+        elif self.parallel_spin.value() > 1:
+            env.insert("OMP_NUM_THREADS", "1")
+
+        if os.name == "nt":
+
+            first = []
+
+            found = shutil.which(self.exe) or self.exe
+
+            for d in (os.path.dirname(os.path.abspath(found)), c["dir"]):
+                if d and d not in first:
+                    first.append(d)
+
+            env.insert("PATH", os.pathsep.join(first + [env.value("PATH", "")]))
+
+        proc.setProcessEnvironment(env)
+
+        c["proc"] = proc
+        c["buffer"] = ""
+        c["tail"] = []
+        c["t0"] = time.time()
+
+        c["log"] = open(os.path.join(c["dir"], "log.txt"), "w",
+                        encoding="utf-8")
+
+        proc.readyRead.connect(lambda i=i: self.on_output(i))
+        proc.finished.connect(
+            lambda code, status, i=i: self.on_finished(i, code, status))
+        proc.errorOccurred.connect(
+            lambda error, i=i: self.on_process_error(i, error))
+
+        self.running[i] = proc
+
+        self.set_state(i, "running", "running")
+
+        self.log_line("case_%s: %s   (%s)" % (
+            c["tag"], wr["CASE_FILE"],
+            ", ".join("%s = %s" % kv for kv in c["params"].items())))
+
+        proc.start(self.exe, [wr["CASE_FILE"]])
+
+    # --------------------------------------------------------
+
+    def on_output(self, i):
+
+        c = self.cases[i]
+
+        proc = c["proc"]
+
+        if proc is None:
+            return
+
+        data = bytes(proc.readAll()).decode("utf-8", errors="replace")
+
+        try:
+            c["log"].write(data)
+            c["log"].flush()
+        except Exception:
+            pass
+
+        c["buffer"] += data
+
+        lines = c["buffer"].split("\n")
+
+        c["buffer"] = lines.pop()
+
+        wr = writer()
+
+        for line in lines:
+
+            line = line.rstrip("\r")
+
+            c["tail"].append(line)
+
+            if len(c["tail"]) > 40:
+                del c["tail"][0]
+
+            step = wr["parse_step"](line)
+
+            if step:
+
+                n, total = step
+
+                total = total or c["total"]
+
+                text = "running: step %d%s" % (
+                    n, "/%d" % total if total else "")
+
+                self.rtable.item(i, 2).setText(text)
+
+    def on_process_error(self, i, error):
+
+        if error == QtCore.QProcess.FailedToStart:
+
+            c = self.cases[i]
+
+            self.running.pop(i, None)
+
+            c["proc"] = None
+
+            self.close_log(c)
+
+            self.fail_case(
+                i, "ElmerSolver could not be started: %s\nSet it in the "
+                "Write and Run macro." % self.exe)
+
+    def close_log(self, c):
+
+        try:
+            c["log"].close()
+        except Exception:
+            pass
+
+    def on_finished(self, i, code, status):
+
+        c = self.cases[i]
+
+        if i not in self.running:
+            return
+
+        self.running.pop(i, None)
+
+        self.on_output(i)
+
+        c["proc"] = None
+
+        self.close_log(c)
+
+        seconds = time.time() - c["t0"]
+
+        if self.stopping:
+
+            self.set_state(i, "stopped", "stopped", seconds)
+
+            self.log_line("case_%s: stopped" % c["tag"], "#c07000")
+
+            self.case_finished(i)
+            return
+
+        crashed = (status == QtCore.QProcess.CrashExit)
+
+        if crashed or code != 0:
+
+            last = [ln for ln in c["tail"] if ln.strip()][-3:]
+
+            self.log_line(
+                "case_%s: ElmerSolver failed (exit code %s). See %s\n%s"
+                % (c["tag"], code, os.path.join(c["dir"], "log.txt"),
+                   "\n".join(last)), "#c03030")
+
+            self.set_state(i, "failed (exit code %s)" % code, "failed",
+                           seconds)
+
+            write_json(os.path.join(c["dir"], "result.json"), {
+                "case": c["n"], "status": "failed", "params": c["params"],
+                "values": {}, "errors": ["exit code %s" % code],
+                "seconds": round(seconds, 1),
+            })
+
+            self.case_finished(i)
+            return
+
+        self.durations.append(seconds)
+
+        try:
+            self.finish_case(i, seconds)
+        except Exception as e:
+            self.log_line("case_%s: ERROR while collecting: %s"
+                          % (c["tag"], e), "#c03030")
+            self.set_state(i, "failed: results", "failed", seconds)
+
+        self.case_finished(i)
+
+    def finish_case(self, i, seconds):
+
+        c = self.cases[i]
+
+        st = self.study
+
+        values, errors = evaluate_outputs(
+            c["dir"], st["outputs"], st["window"])
+
+        n_fields, scalars = collect_results(
+            c["dir"], os.path.join(self.study_folder(), "results"),
+            c["tag"], st["fields"])
+
+        write_json(os.path.join(c["dir"], "result.json"), {
+            "case": c["n"], "status": "ok", "params": c["params"],
+            "values": values, "errors": errors,
+            "seconds": round(seconds, 1),
+            "fields": n_fields, "scalars": scalars,
+        })
+
+        for e in errors:
+            self.log_line("case_%s: %s" % (c["tag"], e), "#c07000")
+
+        self.set_state(i, "done", "ok", seconds)
+
+        self.refresh_results()
+
+    def case_finished(self, i):
+
+        self.done_count += 1
+
+        self.progress.setValue(self.done_count)
+
+        self.pump()
+
+    def tick(self):
+
+        if not self.running and not self.queue:
+            return
+
+        n = len(self.cases)
+
+        text = "%d / %d finished, %d running.  Elapsed %s." % (
+            self.done_count, n, len(self.running),
+            writer()["format_time"](time.time() - self.t_start))
+
+        if self.durations and self.queue:
+
+            avg = sum(self.durations) / len(self.durations)
+
+            left = (len(self.queue) + len(self.running))
+
+            text += "  About %s left." % writer()["format_time"](
+                avg * left / max(1, self.parallel_spin.value()))
+
+        self.progress_label.setText(text)
+
+    def stop_study(self):
+
+        self.stopping = True
+
+        for i in self.queue:
+            self.set_state(i, "not run", "stopped")
+
+        self.queue = []
+
+        for i, proc in list(self.running.items()):
+
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        self.log_line("Stopping ...", "#c07000")
+
+        if not self.running:
+            self.finish_study()
+
+    def finish_study(self):
+
+        self.timer.stop()
+
+        self.set_running(False)
+
+        ok = sum(1 for c in self.cases if c["status"] == "ok")
+        bad = sum(1 for c in self.cases if c["status"] == "failed")
+        skip = sum(1 for c in self.cases if c["status"] == "skipped")
+
+        self.progress_label.setText(
+            "Finished in %s: %d done, %d skipped, %d failed."
+            % (writer()["format_time"](time.time() - self.t_start),
+               ok, skip, bad))
+
+        self.log_line(self.progress_label.text(),
+                      "#c03030" if bad else "#2a8a2a")
+
+        self.refresh_results()
+
+        self.stopping = False
+
+    # ========================================================
+    # tab: results
+    # ========================================================
+
+    def build_results_tab(self):
+
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+
+        row = QtWidgets.QHBoxLayout()
+
+        refresh = QtWidgets.QPushButton("Refresh")
+        refresh.clicked.connect(self.refresh_results)
+
+        recalc = QtWidgets.QPushButton("Recalculate from the files")
+        recalc.setToolTip(
+            "Reads the results again with the list of the tab "
+            "'Results to read' (the cases are not run again).")
+        recalc.clicked.connect(self.recalculate)
+
+        export = QtWidgets.QPushButton("Save CSV as ...")
+        export.clicked.connect(self.export_csv)
+
+        open_ = QtWidgets.QPushButton("Open the study folder")
+        open_.clicked.connect(self.open_folder)
+
+        for b in (refresh, recalc, export, open_):
+            row.addWidget(b)
+
+        row.addStretch(1)
+
+        lay.addLayout(row)
+
+        self.res_label = QtWidgets.QLabel("")
+        self.res_label.setWordWrap(True)
+        lay.addWidget(self.res_label)
+
+        self.restable = QtWidgets.QTableWidget(0, 0)
+        self.restable.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.restable.setMinimumHeight(140)
+
+        lay.addWidget(self.restable, 2)
+
+        box = QtWidgets.QGroupBox("Plot")
+
+        form = QtWidgets.QGridLayout(box)
+
+        self.x_combo = QtWidgets.QComboBox()
+        self.y_combo = QtWidgets.QComboBox()
+        self.s_combo = QtWidgets.QComboBox()
+
+        form.addWidget(QtWidgets.QLabel("x:"), 0, 0)
+        form.addWidget(self.x_combo, 0, 1)
+        form.addWidget(QtWidgets.QLabel("y:"), 0, 2)
+        form.addWidget(self.y_combo, 0, 3)
+        form.addWidget(QtWidgets.QLabel("one curve for each value of:"), 0, 4)
+        form.addWidget(self.s_combo, 0, 5)
+
+        plot = QtWidgets.QPushButton("Plot")
+        plot.clicked.connect(self.draw_plot)
+        form.addWidget(plot, 0, 6)
+
+        self.plot_holder = QtWidgets.QVBoxLayout()
+        form.addLayout(self.plot_holder, 1, 0, 1, 7)
+
+        lay.addWidget(box, 3)
+
+        self.result_rows = []
+
+        return page
+
+    def results_folder(self):
+
+        return self.study_folder()
+
+    def labels_for(self, results):
+        """(parameter labels, output labels) of the study."""
+
+        params = [p["label"] for p in self.sync_params()]
+
+        for r in results:
+            for k in r.get("params", {}):
+                if k not in params:
+                    params.append(k)
+
+        outputs = [o["label"] for o in self.study.get("outputs", [])]
+
+        for r in results:
+            for k in r.get("values", {}):
+                if k not in outputs:
+                    outputs.append(k)
+
+        return params, outputs
+
+    def refresh_results(self, *args):
+
+        try:
+            folder = self.results_folder()
+        except StudyError:
+            return
+
+        results = read_all_results(folder)
+
+        self.result_rows = results
+
+        params, outputs = self.labels_for(results)
+
+        cols = ["Case", "State"] + params + outputs
+
+        self.restable.setRowCount(0)
+        self.restable.setColumnCount(len(cols))
+        self.restable.setHorizontalHeaderLabels(cols)
+
+        for r in results:
+
+            row = self.restable.rowCount()
+            self.restable.insertRow(row)
+
+            cells = [str(r.get("case")), r.get("status", "")]
+            cells += [str(r.get("params", {}).get(p, "")) for p in params]
+
+            for o in outputs:
+
+                v = r.get("values", {}).get(o)
+
+                cells.append("" if v is None else "%.6g" % v)
+
+            for k, text in enumerate(cells):
+                self.restable.setItem(row, k, table_item(text))
+
+        if results:
+
+            try:
+                write_csv(os.path.join(folder, "results.csv"), results,
+                          params, outputs)
+            except Exception:
+                pass
+
+            self.res_label.setText(
+                "%d case(s) in %s   (results.csv is written there)"
+                % (len(results), folder))
+        else:
+            self.res_label.setText("No result yet in %s" % folder)
+
+        for combo, items, extra in ((self.x_combo, params + ["case"], None),
+                                    (self.y_combo, outputs, None),
+                                    (self.s_combo, ["(none)"] + params, None)):
+
+            current = combo.currentText()
+
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(items)
+
+            if current in items:
+                combo.setCurrentIndex(items.index(current))
+
+            combo.blockSignals(False)
+
+    def recalculate(self):
+
+        try:
+            folder = self.results_folder()
+        except StudyError:
+            return
+
+        st = self.collect_study()
+
+        n = 0
+
+        if os.path.isdir(folder):
+
+            for fn in sorted(os.listdir(folder)):
+
+                case_dir = os.path.join(folder, fn)
+
+                r = read_json(os.path.join(case_dir, "result.json"))
+
+                if not fn.startswith("case_") or not r \
+                        or r.get("status") != "ok":
+                    continue
+
+                values, errors = evaluate_outputs(
+                    case_dir, st["outputs"], st["window"])
+
+                r["values"] = values
+                r["errors"] = errors
+
+                write_json(os.path.join(case_dir, "result.json"), r)
+
+                n += 1
+
+        self.log_line("Results recalculated for %d case(s)." % n)
+
+        self.refresh_results()
+
+    def export_csv(self):
+
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save CSV", os.path.join(self.results_folder(),
+                                           "results.csv"),
+            "CSV (*.csv)")
+
+        if not path:
+            return
+
+        params, outputs = self.labels_for(self.result_rows)
+
+        write_csv(path, self.result_rows, params, outputs)
+
+        self.log_line("Saved: " + path)
+
+    def open_folder(self):
+
+        folder = self.results_folder()
+
+        os.makedirs(folder, exist_ok=True)
+
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+
+    def draw_plot(self):
+
+        try:
+
+            try:
+                from matplotlib.backends.backend_qtagg import \
+                    FigureCanvasQTAgg as Canvas
+            except ImportError:
+                from matplotlib.backends.backend_qt5agg import \
+                    FigureCanvasQTAgg as Canvas
+
+            from matplotlib.figure import Figure
+
+        except Exception as e:
+
+            self.log_line("The plot needs matplotlib: %s" % e, "#c03030")
+            return
+
+        xl = self.x_combo.currentText()
+        yl = self.y_combo.currentText()
+        sl = self.s_combo.currentText()
+
+        rows = [r for r in self.result_rows if r.get("status") == "ok"
+                and r.get("values", {}).get(yl) is not None]
+
+        if not rows or not xl or not yl:
+
+            self.log_line("Nothing to plot: run the study and choose the "
+                          "results to read.", "#c07000")
+            return
+
+        def xvalue(r):
+
+            if xl == "case":
+                return float(r["case"])
+
+            return to_float(r.get("params", {}).get(xl, ""))
+
+        series = {}
+
+        for r in rows:
+
+            key = "" if sl in ("", "(none)") else "%s = %s" % (
+                sl, r.get("params", {}).get(sl, ""))
+
+            series.setdefault(key, []).append(r)
+
+        fig = Figure(figsize=(6, 3.4))
+
+        ax = fig.add_subplot(111)
+
+        for key, rs in series.items():
+
+            xs = [xvalue(r) for r in rs]
+
+            if any(x is None for x in xs):
+                xs = list(range(len(rs)))
+
+            ys = [r["values"][yl] for r in rs]
+
+            order = sorted(range(len(xs)), key=lambda k: xs[k])
+
+            ax.plot([xs[k] for k in order], [ys[k] for k in order],
+                    marker="o", label=key or yl)
+
+        ax.set_xlabel(xl)
+        ax.set_ylabel(yl)
+        ax.grid(True, alpha=0.3)
+
+        if len(series) > 1:
+            ax.legend(fontsize=8)
+
+        fig.tight_layout()
+
+        while self.plot_holder.count():
+
+            item = self.plot_holder.takeAt(0)
+
+            if item.widget():
+                item.widget().deleteLater()
+
+        self.canvas = Canvas(fig)
+        self.canvas.setMinimumHeight(240)
+
+        self.plot_holder.addWidget(self.canvas)
+
+    # ========================================================
+
+    def closeEvent(self, event):
+
+        self.save_study()
+
+        for proc in list(self.running.values()):
+
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        super().closeEvent(event)
+
+
+# ------------------------------------------------------------
+# RUN
+# ------------------------------------------------------------
+
+if __name__ == "__main__":
+
+    if App.ActiveDocument is None:
+
+        QtWidgets.QMessageBox.warning(
+            Gui.getMainWindow(), "Elmer Parametric Study",
+            "No active document. Open your machine model first."
+        )
+
+    else:
+
+        try:
+            Gui._elmer_parametric_dialog.close()
+        except Exception:
+            pass
+
+        Gui._elmer_parametric_dialog = ParametricDialog(Gui.getMainWindow())
+        Gui._elmer_parametric_dialog.show()

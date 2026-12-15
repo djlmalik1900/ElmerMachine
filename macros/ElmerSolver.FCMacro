@@ -65,7 +65,15 @@ SOLUTIONS = [
     ("indheat2d", "Induction heating 2D (MagnetoDynamics2D + Heat)",
      "Cartesian 2D"),
     ("indheat", "Induction heating 3D (WhitneyAV + Heat)", "Cartesian 3D"),
+    ("heat2d", "Heat equation 2D (HeatSolver)", "Cartesian 2D"),
+    ("heat3d", "Heat equation 3D (HeatSolver)", "Cartesian 3D"),
 ]
+
+# heat equation alone (the heat solver is the main solver)
+PURE_HEAT = ("heat2d", "heat3d")
+
+# solutions that need an initial temperature, Stefan-Boltzmann ...
+HEAT_SOLUTIONS = ("heat2d", "heat3d", "indheat2d", "indheat")
 
 # induction heating uses the magnetodynamics solvers + a heat solver
 BASE_SOLUTION = {"indheat2d": "mgdyn2d", "indheat": "mgdyn"}
@@ -349,9 +357,56 @@ _MORE_KEYWORDS = [
     ("Save scalars", "Boundary Id 1", "Integer 1", "restrict to a boundary"),
     ("Save scalars", "Mask Name", 'String "mask"', ""),
 
-    # heat equation (induction heating)
+    # heat equation (HeatSolver)
     ("Heat equation", "Stabilize", "Logical True", ""),
     ("Heat equation", "Bubbles", "Logical False", ""),
+    ("Heat equation", "Apply Limiter", "Logical True",
+     "soft limits: Temperature Lower / Upper Limit in the Body Force"),
+    ("Heat equation", "Smart Heater Control After Tolerance",
+     "Real 1.0e-3", ""),
+    ("Heat equation", "Nonlinear System Newton After Iterations",
+     "Integer 3", "radiation: Picard, then Newton"),
+    ("Heat equation", "Nonlinear System Newton After Tolerance",
+     "Real 1.0e-3", ""),
+    ("Heat radiation", "Radiator Coordinates(1,3)", "Real 0.0 0.0 0.0",
+     "n radiating point sources"),
+    ("Heat radiation", "Radiator Power", "Real 100.0", ""),
+    ("Heat radiation", "Radiator Temperature", "Real 1000.0",
+     "spectral model only"),
+    ("Heat radiation", "Compute Radiator Factors", "Logical True", ""),
+    ("Heat radiation", "Update Radiator Factors", "Logical True", ""),
+    ("Heat radiation", "Update View Factors", "Logical True", ""),
+    ("Heat radiation", "Minimum View Factor", "Real 1.0e-8", ""),
+    ("Heat radiation", "View Factors Geometry Tolerance", "Real 1.0e-6", ""),
+    ("Heat radiation", "View Factors Fixed After Iterations", "Integer 3",
+     ""),
+    ("Heat radiation", "View Factors Fixed Tolerance", "Real 1.0e-3", ""),
+    ("Heat radiation", "Viewfactor Symmetry x", "Logical True", ""),
+    ("Heat radiation", "Viewfactor Symmetry y", "Logical True", ""),
+    ("Heat radiation", "Viewfactor Symmetry z", "Logical True", ""),
+    ("Heat radiation", "Viewfactor Divide", "Integer 1", "axisymmetric"),
+    ("Heat radiation", "Viewfactor Combine Elements", "Logical True",
+     "axisymmetric"),
+    ("Heat radiation", "Viewfactor Number Of Rays", "Integer 1", "2D, 3D"),
+    ("Heat radiation", "Viewfactor Area Tolerance", "Real 1.0", "2D, 3D"),
+    ("Heat radiation", "Viewfactor Factor Tolerance", "Real 1.0", "2D, 3D"),
+    ("Heat radiation", "Update Gebhart Factors", "Logical True",
+     "emissivity depends on the temperature"),
+    ("Heat radiation", "Minimum Gebhart Factor", "Real 1.0e-8", ""),
+    ("Heat radiation", "Implicit Gebhart Factor Fraction", "Real 1.0",
+     "0 = explicit, 1 = implicit"),
+    ("Heat radiation", "Matrix Topology Fixed", "Logical True", ""),
+    ("Heat radiation", "Gebhart Factors Fixed After Iterations",
+     "Integer 3", ""),
+    ("Heat radiation", "Gebhart Factors Fixed Tolerance", "Real 1.0e-3", ""),
+    ("Heat radiation", "Radiosity Model", "Logical True",
+     "instead of the Gebhart factors"),
+    ("Heat radiation", "Spectral Model", "Logical True", ""),
+    ("Heat radiation", "Spectral Dt", "Real 20.0", "temperature interval [K]"),
+    ("Heat radiation", "radiation: Linear System Solver", "Direct", ""),
+    ("Heat radiation", "radiation: Linear System Symmetric", "True", ""),
+    ("Heat radiation", "radiation: Linear System Positive Definite", "True",
+     ""),
 ]
 
 _known = set(k for _g, k, _d, _n in SOLVER_CATALOG)
@@ -413,6 +468,7 @@ PROCEDURE_CHOICES = {
         'File "StatMag" "StatMagSolver"',
         'File "StatElecSolve" "StatElecSolver"',
         'File "StatCurrentSolve" "StatCurrentSolver"',
+        'File "HeatSolve" "HeatSolver"',
     ],
     "heat": ['File "HeatSolve" "HeatSolver"'],
     "post": ['"MagnetoDynamics" "MagnetoDynamicsCalcFields"'],
@@ -436,6 +492,7 @@ VARIABLE_CHOICES = {
         'String "A"',
         'String "A[A Re:1 A Im:1]"',
         'String "av"',
+        'String "Temperature"',
     ],
     "heat": ['String "Temperature"'],
 }
@@ -443,7 +500,10 @@ VARIABLE_CHOICES = {
 
 # keywords of the two branches of the linear system: with Direct only the
 # direct ones are shown / written, with Iterative only the iterative ones
-DIRECT_KEYS = {"linear system direct method"}
+DIRECT_KEYS = {
+    "linear system direct method", "linear system refactorize",
+    "linear system free factorization",
+}
 
 ITERATIVE_KEYS = {
     "linear system iterative method", "linear system preconditioning",
@@ -451,8 +511,82 @@ ITERATIVE_KEYS = {
     "linear system abort not converged", "linear system residual output",
     "linear system gcr restart", "bicgstabl polynomial degree",
     "linear system ilu order", "linear system ilut tolerance",
-    "linear system precondition recompute",
+    "linear system precondition recompute", "linear system gmres restart",
+    "idrs parameter", "linear system normwise backward error",
 }
+
+# rows added when the linear solver is chosen: (keyword, value, on)
+BRANCH_ROWS = {
+    "direct": [
+        ("Linear System Direct Method", "UMFPACK", True),
+        ("Linear System Refactorize", "Logical True", False),
+        ("Linear System Free Factorization", "Logical False", False),
+    ],
+    "iterative": [
+        ("Linear System Iterative Method", "BiCGStab", True),
+        ("Linear System Preconditioning", "ILU0", True),
+        ("Linear System Max Iterations", "1000", True),
+        ("Linear System Convergence Tolerance", "1e-8", True),
+        ("Linear System Abort Not Converged", "False", True),
+        ("Linear System Residual Output", "Integer 20", False),
+        ("Linear System ILU Order", "1", False),
+        ("Linear System ILUT Tolerance", "1.0e-3", False),
+        ("Linear System GCR Restart", "500", False),
+        ("Linear System GMRES Restart", "200", False),
+        ("BiCGstabl Polynomial Degree", "4", False),
+        ("Idrs Parameter", "Integer 4", False),
+        ("Linear System Precondition Recompute", "1", False),
+    ],
+}
+
+SOLVER_GROUPS = [
+    "Solver", "Options", "Nonlinear system", "Linear system",
+    "Linear system: direct", "Linear system: iterative",
+    "Heat radiation", "Post-processing",
+]
+
+_SOLVER_KEYS = {
+    "equation", "procedure", "variable", "exec solver", "exec intervals",
+    "optimize bandwidth", "variable dofs", "target variable",
+}
+
+_RADIATION_WORDS = (
+    "radiation", "viewfactor", "view factor", "gebhart", "radiator",
+    "radiosity", "spectral", "matrix topology",
+)
+
+
+def key_group(key):
+    """Group (name) of a solver keyword: the table is sorted by it."""
+
+    k = key.strip().lower()
+
+    if any(w in k for w in _RADIATION_WORDS):
+        return "Heat radiation"
+
+    if k in _SOLVER_KEYS:
+        return "Solver"
+
+    if k.startswith("nonlinear system") or k.startswith("steady state"):
+        return "Nonlinear system"
+
+    if k in DIRECT_KEYS:
+        return "Linear system: direct"
+
+    if k in ITERATIVE_KEYS:
+        return "Linear system: iterative"
+
+    if k.startswith("linear system"):
+        return "Linear system"
+
+    if k.startswith("calculate "):
+        return "Post-processing"
+
+    return "Options"
+
+
+def group_rank(key):
+    return SOLVER_GROUPS.index(key_group(key))
 
 
 def inactive_linear_keys(options):
@@ -576,6 +710,8 @@ FLAGS = {
     "elforce": _ES_FLAGS,
     "indheat2d": _IH_FLAGS,
     "indheat": _IH_FLAGS,
+    "heat2d": [],
+    "heat3d": [],
 }
 
 # headings of the Results tab
@@ -624,8 +760,39 @@ def solver(sid, title, role, options, enabled=True):
     }
 
 
+def _heat_options():
+    """The heat solver (HeatSolve): all the keywords of the manual that
+    matter are here or in the catalog (Add keyword)."""
+
+    return [
+        opt("Equation", 'String "Heat Equation"'),
+        opt("Procedure", 'File "HeatSolve" "HeatSolver"'),
+        opt("Variable", 'String "Temperature"'),
+        opt("Exec Solver", 'String "Always"'),
+        opt("Stabilize", "Logical True"),
+        opt("Bubbles", "Logical False", on=False),
+        opt("Apply Limiter", "Logical True", on=False),
+        opt("Nonlinear System Convergence Tolerance", "1.0e-5"),
+        opt("Nonlinear System Max Iterations", "20"),
+        opt("Nonlinear System Newton After Iterations", "3", on=False),
+        opt("Nonlinear System Newton After Tolerance", "1.0e-3", on=False),
+        opt("Nonlinear System Relaxation Factor", "1.0", on=False),
+        opt("Steady State Convergence Tolerance", "1.0e-5"),
+        opt("Linear System Solver", "Iterative"),
+        opt("Linear System Iterative Method", "BiCGStab"),
+        opt("Linear System Preconditioning", "ILU0"),
+        opt("Linear System Max Iterations", "500"),
+        opt("Linear System Convergence Tolerance", "1.0e-8"),
+        opt("Linear System Abort Not Converged", "False"),
+    ]
+
+
 def _default_solver_base(solution, sid):
     """Default solver of the given id for a solution type."""
+
+    if sid == "main" and solution in PURE_HEAT:
+        return solver("main", "Heat equation (HeatSolver)", "main",
+                      _heat_options())
 
     if sid == "main" and solution == "mgdyn2d":
         return solver("main", "MgDyn2D (MagnetoDynamics2D)", "main", [
@@ -782,7 +949,6 @@ def _default_solver_base(solution, sid):
             opt("Procedure", '"FourierLoss" "FourierLossSolver"'),
             opt("Target Variable", '"A"'),
             opt("Target Variable Direct", "Logical True"),
-            opt("Target Variable", '"Magnetic Flux Density"', on=False),
             opt("Variable", "Fourier Loss"),
             opt("Fourier Loss Filename", 'File "Loss.dat"'),
             # number of harmonics: high enough to capture the slotting
@@ -822,6 +988,9 @@ def _default_solver_base(solution, sid):
             opt("Variable", 'String "Temperature"'),
             opt("Exec Solver", 'String "Always"'),
             opt("Stabilize", "Logical True"),
+            opt("Nonlinear System Convergence Tolerance", "1.0e-5",
+                on=False),
+            opt("Nonlinear System Max Iterations", "20", on=False),
             opt("Steady State Convergence Tolerance", "1.0e-5"),
             opt("Linear System Solver", "Iterative"),
             opt("Linear System Iterative Method", "BiCGStab"),
@@ -990,7 +1159,48 @@ FULL_SETTINGS = {
     "statcurrent_main": _EXEC + _LINEAR_BASIC,
 
     # heat equation
-    "heat": _EXEC + _LINEAR_BASIC,
+    "heat": _EXEC + [
+        _h("Heat equation"),
+        ("Variable", 'String "Temperature"'),
+        ("Stabilize", "Logical True"),
+        ("Bubbles", "Logical True"),
+        ("Apply Limiter", "Logical True"),
+        ("Smart Heater Control After Tolerance", "Real 1.0e-3"),
+    ] + _NONLINEAR + [
+        ("Steady State Convergence Tolerance", "1.0e-5"),
+        _h("Radiators"),
+        ("Radiator Coordinates(1,3)", "Real 0.0 0.0 0.0"),
+        ("Radiator Power", "Real 100.0"),
+        ("Radiator Temperature", "Real 1000.0"),
+        ("Compute Radiator Factors", "Logical True"),
+        ("Update Radiator Factors", "Logical True"),
+        _h("View factors"),
+        ("Update View Factors", "Logical True"),
+        ("Minimum View Factor", "Real 1.0e-8"),
+        ("View Factors Geometry Tolerance", "Real 1.0e-6"),
+        ("View Factors Fixed After Iterations", "Integer 3"),
+        ("View Factors Fixed Tolerance", "Real 1.0e-3"),
+        ("Viewfactor Symmetry x", "Logical True"),
+        ("Viewfactor Divide", "Integer 1"),
+        ("Viewfactor Combine Elements", "Logical True"),
+        ("Viewfactor Number Of Rays", "Integer 1"),
+        ("Viewfactor Area Tolerance", "Real 1.0"),
+        ("Viewfactor Factor Tolerance", "Real 1.0"),
+        _h("Gebhart factors"),
+        ("Update Gebhart Factors", "Logical True"),
+        ("Minimum Gebhart Factor", "Real 1.0e-8"),
+        ("Implicit Gebhart Factor Fraction", "Real 1.0"),
+        ("Matrix Topology Fixed", "Logical True"),
+        ("Gebhart Factors Fixed After Iterations", "Integer 3"),
+        ("Gebhart Factors Fixed Tolerance", "Real 1.0e-3"),
+        _h("Radiosity model"),
+        ("Radiosity Model", "Logical True"),
+        ("Spectral Model", "Logical True"),
+        ("Spectral Dt", "Real 20.0"),
+        ("radiation: Linear System Solver", "Direct"),
+        ("radiation: Linear System Symmetric", "True"),
+        ("radiation: Linear System Positive Definite", "True"),
+    ] + _LINEAR_BASIC,
 
     # circuits
     "circuit": _EXEC + [
@@ -1061,6 +1271,10 @@ FULL_SETTINGS = {
 
 # the full setting of the solvers (switched-off rows) is optional: the
 # dialog switches it on / off ("Show all keywords")
+# the heat equation alone: the heat solver is the main solver
+FULL_SETTINGS["heat2d_main"] = FULL_SETTINGS["heat"]
+FULL_SETTINGS["heat3d_main"] = FULL_SETTINGS["heat"]
+
 SHOW_ALL = {"on": False}
 
 
@@ -1232,6 +1446,9 @@ def _solver_with_defaults(solution, sid, sim_type):
 def default_solvers(solution, sim_type="transient"):
     """The solvers of a solution type (circuit + main + post / force)."""
 
+    if solution in PURE_HEAT:
+        return [default_solver(solution, "main", sim_type)]
+
     ids = ["circuit", "main"]
 
     # 3D coils: the CoilSolver comes first
@@ -1286,6 +1503,9 @@ def new_sim():
         "post_file": "",
         "solver_input_file": "",
         "output_caller": "",            # '' / True / False
+        "initial_temperature": "",      # Initial Condition (heat), '' = none
+        "stefan_boltzmann": "5.670374419e-8",   # Constants (radiation)
+        "equation_lines": "",           # extra lines in every Equation
         "extra": "",
     }
 
@@ -1310,6 +1530,7 @@ def new_data():
         "flags": default_flags(solution),
         "loss_entities": [],
         "code": [],
+        "initial": {"conditions": [], "constants": []},
         "next_uid": 1,
     }
 
@@ -1349,12 +1570,37 @@ def apply_solution(data, solution):
     elif depth == "l":
         data["sim"]["circuit_depth"] = ""
 
-    keep = [s for s in data["solvers"]
-            if s["id"] in ("result", "scalars", "loss", "circout")]
+    if solution in PURE_HEAT:
+        keep_ids = ("result", "scalars")
+    else:
+        keep_ids = ("result", "scalars", "loss", "circout")
+
+    keep = [s for s in data["solvers"] if s["id"] in keep_ids]
+
+    # the heat equation alone has no circuits: no circuit output, and the
+    # circuit results file is not written
+    if solution in PURE_HEAT:
+        for s in keep:
+            if s["id"] == "scalars":
+                s["enabled"] = False
+    elif old_solution in PURE_HEAT:
+        for s in keep:
+            if s["id"] == "scalars":
+                s["enabled"] = True
+        for sid in ("loss", "circout"):
+            if find_solver({"solvers": keep}, sid) is None:
+                extra = default_solver(solution, sid, data["sim_type"])
+                if extra is not None:
+                    keep.append(extra)
 
     data["solvers"] = default_solvers(solution, data["sim_type"]) + keep
 
     data["flags"] = default_flags(solution)
+
+    # initial temperature of the heat equation
+    if solution in HEAT_SOLUTIONS \
+            and not str(data["sim"].get("initial_temperature", "")).strip():
+        data["sim"]["initial_temperature"] = "293.15"
 
     sync_variable(data)
 
@@ -1365,10 +1611,18 @@ def apply_study_defaults(data):
     keep = [s for s in data["solvers"]
             if s["id"] in ("result", "scalars", "loss")]
 
-    data["solvers"] = (
-        default_solvers(data["solution"], data["sim_type"]) + keep
-        + [default_solver(data["solution"], "circout", data["sim_type"])]
-    )
+    if data["solution"] in PURE_HEAT:
+
+        data["solvers"] = default_solvers(
+            data["solution"], data["sim_type"]) + [
+            s for s in keep if s["id"] != "loss"]
+
+    else:
+
+        data["solvers"] = (
+            default_solvers(data["solution"], data["sim_type"]) + keep
+            + [default_solver(data["solution"], "circout", data["sim_type"])]
+        )
 
     sync_variable(data)
 
@@ -1524,12 +1778,192 @@ def simulation_lines(data):
     return L
 
 
+# keywords of an Initial Condition: (keyword, value, comment)
+IC_CATALOG = [
+    ("Temperature", "293.15", "K (heat equation)"),
+    ("Pressure", "0", "Pa"),
+    ("Velocity 1", "0", "m/s"),
+    ("Velocity 2", "0", "m/s"),
+    ("Velocity 3", "0", "m/s"),
+    ("Displacement 1", "0", "m"),
+    ("Displacement 2", "0", "m"),
+    ("Displacement 3", "0", "m"),
+    ("Electric Potential", "0", "V"),
+    ("Potential", "0", "V (electrostatics)"),
+    ("A", "0", "magnetic vector potential (2D)"),
+    ("Magnetic Flux Density 1", "0", "T"),
+    ("Magnetic Flux Density 2", "0", "T"),
+    ("Magnetic Flux Density 3", "0", "T"),
+    ("Turbulent Kinetic Energy", "1e-3", ""),
+    ("Kinetic Dissipation", "1e-3", ""),
+    ("Phase", "0", ""),
+]
+
+# physical constants: (name, symbol, value, unit, Elmer keyword of the
+# Constants section or "")
+PHYSICAL_CONSTANTS = [
+    ("Speed of light in vacuum", "c0", "299792458", "m/s", ""),
+    ("Permittivity of vacuum", "eps0", "8.8541878128e-12", "F/m",
+     "Permittivity Of Vacuum"),
+    ("Permeability of vacuum", "mu0", "1.25663706212e-6", "H/m",
+     "Permeability Of Vacuum"),
+    ("Impedance of vacuum", "Z0", "376.730313668", "ohm", ""),
+    ("Coulomb constant", "k_e", "8.9875517923e9", "N m2/C2", ""),
+    ("Elementary charge", "q_e", "1.602176634e-19", "C", "Unit Charge"),
+    ("Boltzmann constant", "k_B", "1.380649e-23", "J/K",
+     "Boltzmann Constant"),
+    ("Stefan-Boltzmann constant", "sigma_SB", "5.670374419e-8",
+     "W/(m2 K4)", "Stefan Boltzmann"),
+    ("Planck constant", "h_P", "6.62607015e-34", "J s", ""),
+    ("Reduced Planck constant", "hbar", "1.054571817e-34", "J s", ""),
+    ("Avogadro constant", "N_A", "6.02214076e23", "1/mol", ""),
+    ("Molar gas constant", "R_gas", "8.314462618", "J/(mol K)", ""),
+    ("Faraday constant", "F_Far", "96485.33212", "C/mol", ""),
+    ("Electron mass", "m_e", "9.1093837015e-31", "kg", ""),
+    ("Proton mass", "m_p", "1.67262192369e-27", "kg", ""),
+    ("Neutron mass", "m_n", "1.67492749804e-27", "kg", ""),
+    ("Atomic mass unit", "u_amu", "1.66053906660e-27", "kg", ""),
+    ("Bohr magneton", "mu_B", "9.2740100783e-24", "J/T", ""),
+    ("Nuclear magneton", "mu_N", "5.0507837461e-27", "J/T", ""),
+    ("Magnetic flux quantum", "Phi0", "2.067833848e-15", "Wb", ""),
+    ("Josephson constant", "K_J", "4.835978484e14", "Hz/V", ""),
+    ("von Klitzing constant", "R_K", "25812.80745", "ohm", ""),
+    ("Fine-structure constant", "alpha_fs", "7.2973525693e-3", "", ""),
+    ("Rydberg constant", "R_inf", "10973731.568160", "1/m", ""),
+    ("Bohr radius", "a0", "5.29177210903e-11", "m", ""),
+    ("Gravitational constant", "G_grav", "6.67430e-11", "m3/(kg s2)", ""),
+    ("Standard gravity", "g_n", "9.80665", "m/s2", ""),
+    ("Gravity vector (x y z g)", "Gravity(4)", "0 -1 0 9.80665", "",
+     "Gravity(4)"),
+    ("Wien displacement constant", "b_Wien", "2.897771955e-3", "m K", ""),
+    ("Zero Celsius", "T_zeroC", "273.15", "K", ""),
+    ("Standard atmosphere", "p_atm", "101325", "Pa", ""),
+    ("Molar volume of ideal gas (STP)", "V_m", "22.41396954e-3", "m3/mol",
+     ""),
+    ("Air: density (20 degC)", "rho_air", "1.204", "kg/m3", ""),
+    ("Air: specific heat", "cp_air", "1005", "J/(kg K)", ""),
+    ("Air: heat conductivity (20 degC)", "k_air", "0.0257", "W/(m K)", ""),
+    ("Air: dynamic viscosity (20 degC)", "mu_air", "1.81e-5", "Pa s", ""),
+    ("Air: speed of sound (20 degC)", "c_air", "343", "m/s", ""),
+    ("Water: density (20 degC)", "rho_water", "998", "kg/m3", ""),
+    ("Water: specific heat", "cp_water", "4182", "J/(kg K)", ""),
+    ("Water: heat conductivity (20 degC)", "k_water", "0.598", "W/(m K)",
+     ""),
+    ("Water: dynamic viscosity (20 degC)", "mu_water", "1.002e-3", "Pa s",
+     ""),
+    ("Copper: resistivity temperature coefficient", "alpha_Cu", "0.00393",
+     "1/K", ""),
+    ("Copper: electric conductivity (20 degC)", "sigma_Cu", "5.8e7",
+     "S/m", ""),
+    ("Aluminium: electric conductivity (20 degC)", "sigma_Al", "3.5e7",
+     "S/m", ""),
+]
+
+
+def param_name(text):
+    """A name that MATC / the sif accepts as a parameter."""
+
+    n = re.sub(r"[^A-Za-z0-9_]", "_", text.strip())
+
+    if n and n[0].isdigit():
+        n = "_" + n
+
+    return n
+
+
+def real_text(value):
+    """'Real v' unless the value already has a type or is a $ expression."""
+
+    v = str(value).strip()
+
+    if not v:
+        return ""
+
+    if re.match(r"^(real|integer|logical|string|file|variable|\$)\b", v,
+                re.I) or v.startswith("$"):
+        return v
+
+    return "Real " + v
+
+
+def all_params(data):
+    """The parameters plus the constants written as parameters."""
+
+    out = [list(p) for p in data["params"]]
+
+    have = {p[0].strip() for p in out}
+
+    for c in data["initial"]["constants"]:
+
+        if not c.get("on", True) or c.get("target") != "parameter":
+            continue
+
+        name = param_name(c.get("name", ""))
+
+        if name and name not in have:
+
+            out.append([name, str(c.get("value", "")).strip(),
+                        (c.get("comment") or "").strip()])
+            have.add(name)
+
+    return out
+
+
+def constants_lines(data):
+    """Lines of the Constants section (keywords of Elmer)."""
+
+    L = []
+    seen = set()
+
+    for c in data["initial"]["constants"]:
+
+        if not c.get("on", True) or c.get("target") == "parameter":
+            continue
+
+        name = c.get("name", "").strip()
+        value = str(c.get("value", "")).strip()
+
+        if not name or not value or name.lower() in seen:
+            continue
+
+        seen.add(name.lower())
+
+        L.append("  %s = %s" % (name, real_text(value)))
+
+    return L
+
+
+def initial_conditions_info(data, labels_of):
+    """The initial conditions for solvers.json."""
+
+    out = []
+
+    for ic in data["initial"]["conditions"]:
+
+        lines = []
+
+        for o in ic.get("options", []):
+
+            if o.get("on", True) and o["key"].strip() \
+                    and str(o["value"]).strip():
+                lines.append("  %s = %s" % (
+                    o["key"].strip(), real_text(o["value"])))
+
+        out.append({
+            "name": ic.get("name", ""),
+            "entities": [labels_of(e) for e in ic.get("entities", [])],
+            "lines": lines,
+        })
+
+    return out
+
+
 def parameters_text(data):
     """'$ name = value' lines."""
 
     L = []
 
-    for name, value, comment in data["params"]:
+    for name, value, comment in all_params(data):
 
         if not name.strip():
             continue
@@ -1677,6 +2111,22 @@ def validate(data):
             == "Cartesian 3D":
         warnings.append("Magnetodynamics 2D with a 3D coordinate system.")
 
+    if data["solution"] in HEAT_SOLUTIONS:
+
+        t0 = str(s.get("initial_temperature", "")).strip()
+
+        if not t0 and t == "transient":
+            warnings.append(
+                "Heat equation, transient: no initial temperature (the "
+                "temperature starts at 0)."
+            )
+
+        if t == "harmonic" and data["solution"] in PURE_HEAT:
+            warnings.append(
+                "The heat equation has no harmonic mode: use Static or "
+                "Transient."
+            )
+
     if not any(sv["id"] == "main" and sv["enabled"]
                for sv in data["solvers"]):
         errors.append("The main solver is switched off.")
@@ -1748,8 +2198,11 @@ def load_data(doc):
         except Exception:
             pass
 
-    for key in ("loss_entities", "code", "params", "flags"):
+    for key in ("loss_entities", "code", "params", "flags", "initial"):
         data.setdefault(key, new_data()[key])
+
+    data["initial"].setdefault("conditions", [])
+    data["initial"].setdefault("constants", [])
 
     # the magnetic potential is called A everywhere (never "Potential")
     if data["solution"] in MAGNETIC_SOLUTIONS + ("statmag",):
@@ -1994,6 +2447,16 @@ def option_text(o):
 # FILES
 # ------------------------------------------------------------
 
+def heat_value(data, key):
+    """A heat setting (only for the solutions with a heat equation)."""
+
+    if data["solution"] not in HEAT_SOLUTIONS:
+        return ""
+
+    return str(data["sim"].get(key, "")).strip() if key != "equation_lines" \
+        else data["sim"].get(key, "")
+
+
 def write_solver_files(data, folder, labels_of):
     """Writes the files. Returns the number of solver files."""
 
@@ -2035,9 +2498,14 @@ def write_solver_files(data, folder, labels_of):
             "simulation_type": data["sim_type"],
             "parameters": [
                 {"name": n, "value": v, "comment": c}
-                for n, v, c in data["params"]
+                for n, v, c in all_params(data)
             ],
+            "constants": constants_lines(data),
+            "initial_conditions": initial_conditions_info(data, labels_of),
             "simulation_lines": "\n".join(simulation_lines(data)) + "\n",
+            "initial_temperature": heat_value(data, "initial_temperature"),
+            "stefan_boltzmann": heat_value(data, "stefan_boltzmann"),
+            "equation_lines": heat_value(data, "equation_lines"),
             "solvers": info,
             "equations": equations_info(data),
             "loss_bodies": [labels_of(e) for e in data["loss_entities"]],
@@ -2133,6 +2601,84 @@ class CatalogDialog(QtWidgets.QDialog):
         return item.data(QtCore.Qt.UserRole) if item is not None else None
 
 
+class ConstantDialog(QtWidgets.QDialog):
+    """List of physical constants with a search field."""
+
+    def __init__(self, parent):
+
+        super().__init__(parent)
+
+        self.setWindowTitle("Add constant")
+        self.resize(760, 520)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        self.filter = QtWidgets.QLineEdit()
+        self.filter.setPlaceholderText(
+            "Search (name, symbol, unit: e.g. boltzmann, air, mu0)")
+        self.filter.textChanged.connect(self.apply_filter)
+
+        lay.addWidget(self.filter)
+
+        self.table = QtWidgets.QTableWidget(len(PHYSICAL_CONSTANTS), 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Constant", "Symbol", "Value", "Unit"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(
+            QtWidgets.QAbstractItemView.NoEditTriggers)
+
+        for r, (name, sym, value, unit, key) in enumerate(
+                PHYSICAL_CONSTANTS):
+
+            label = name + ("   [Constants: %s]" % key if key else "")
+
+            for c, text in enumerate((label, sym, value, unit)):
+                self.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        h.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+
+        self.table.doubleClicked.connect(self.accept)
+
+        lay.addWidget(self.table, 1)
+
+        lay.addWidget(QtWidgets.QLabel(
+            "Select one or several (Ctrl / Shift) and press OK. The ones "
+            "marked [Constants: ...] are keywords of the Elmer Constants "
+            "section; the others become parameters ($ symbol = value)."
+        ))
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def apply_filter(self):
+
+        text = self.filter.text().strip().lower()
+
+        for r in range(self.table.rowCount()):
+
+            hay = " ".join(
+                self.table.item(r, c).text().lower() for c in range(4))
+
+            self.table.setRowHidden(r, bool(text) and text not in hay)
+
+    def chosen(self):
+
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+
+        return [PHYSICAL_CONSTANTS[r] for r in rows]
+
+
 class SolverEditor(QtWidgets.QWidget):
     """Table of keywords of one solver: on / keyword / value."""
 
@@ -2157,14 +2703,16 @@ class SolverEditor(QtWidgets.QWidget):
         self.enabled.stateChanged.connect(self.collect)
         lay.addWidget(self.enabled)
 
-        self.table = QtWidgets.QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["On", "Keyword", "Value"])
+        self.table = QtWidgets.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["On", "Keyword", "Value", "Group"])
         self.table.verticalHeader().setVisible(False)
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
         header.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
         self.table.setColumnWidth(1, 330)
 
         self.table.itemChanged.connect(self.collect)
@@ -2180,11 +2728,18 @@ class SolverEditor(QtWidgets.QWidget):
         add_blank = QtWidgets.QPushButton("Add blank row")
         add_blank.clicked.connect(self.add_blank)
 
+        sort_b = QtWidgets.QPushButton("Sort by group")
+        sort_b.setToolTip(
+            "Solver, options, nonlinear system, linear system "
+            "(direct / iterative), radiation, post-processing")
+        sort_b.clicked.connect(self.sort_rows)
+
         remove = QtWidgets.QPushButton("Remove row")
         remove.clicked.connect(self.remove_row)
 
         row.addWidget(add_cat)
         row.addWidget(add_blank)
+        row.addWidget(sort_b)
         row.addWidget(remove)
 
         if get_default is not None:
@@ -2237,9 +2792,14 @@ class SolverEditor(QtWidgets.QWidget):
         for o in solver_dict["options"]:
             self.add_row(o)
 
-        self.loading = False
-
         self.branch = self.current_branch()
+
+        # the rows of the chosen linear solver, sorted by group
+        if self.has_linear_solver():
+            self.ensure_branch_rows(self.branch)
+            self.organise()
+
+        self.loading = False
 
         self.ensure_value_widgets()
 
@@ -2340,6 +2900,98 @@ class SolverEditor(QtWidgets.QWidget):
         t.setItem(r, 1, QtWidgets.QTableWidgetItem(o["key"]))
         t.setItem(r, 2, QtWidgets.QTableWidgetItem(o["value"]))
 
+        self.set_group_cell(r, o["key"])
+
+    # --------------------------------------------------------
+
+    GROUP_COLORS = ["#e8eef7", "#eef7e8", "#f7efe8", "#f1e8f7",
+                    "#e8f7f5", "#f7f4e8", "#f7e8ee", "#eeeeee"]
+
+    def set_group_cell(self, r, key):
+
+        name = key_group(key)
+
+        item = QtWidgets.QTableWidgetItem(name)
+        item.setFlags(QtCore.Qt.ItemIsEnabled)
+        item.setBackground(QtGui.QColor(
+            self.GROUP_COLORS[SOLVER_GROUPS.index(name)]))
+        item.setForeground(QtGui.QColor("#202020"))
+
+        self.table.setItem(r, 3, item)
+
+    # --------------------------------------------------------
+
+    def has_linear_solver(self):
+
+        return any(
+            k and k.text().strip().lower() == "linear system solver"
+            for k in (self.table.item(r, 1)
+                      for r in range(self.table.rowCount()))
+        )
+
+    def ensure_branch_rows(self, branch):
+        """Adds the (missing) keywords of Direct / Iterative as rows."""
+
+        t = self.table
+
+        have = {
+            t.item(r, 1).text().strip().lower()
+            for r in range(t.rowCount()) if t.item(r, 1)
+        }
+
+        for key, value, on in BRANCH_ROWS.get(branch, []):
+
+            if key.lower() not in have:
+
+                self.add_row({"on": on, "key": key, "value": value})
+
+    def organise(self):
+        """Sorts the rows by group (stable: the order inside is kept)."""
+
+        t = self.table
+
+        rows = [
+            {
+                "on": t.item(r, 0).checkState() == QtCore.Qt.Checked,
+                "key": t.item(r, 1).text(),
+                "value": t.item(r, 2).text(),
+            }
+            for r in range(t.rowCount())
+        ]
+
+        rows.sort(key=lambda o: group_rank(o["key"]))
+
+        was = self.loading
+        self.loading = True
+
+        t.setRowCount(0)
+
+        for o in rows:
+            self.add_row(o)
+
+        self.loading = was
+
+    def add_branch(self, branch):
+
+        if self.solver is None or branch != self.branch:
+            return
+
+        was = self.loading
+        self.loading = True
+        self.ensure_branch_rows(branch)
+        self.organise()
+        self.loading = was
+
+        self.collect()
+
+    def sort_rows(self):
+
+        if self.solver is None:
+            return
+
+        self.organise()
+        self.collect()
+
     # --------------------------------------------------------
 
     def collect(self, *args):
@@ -2407,6 +3059,10 @@ class SolverEditor(QtWidgets.QWidget):
 
         if branch == previous or branch not in ("direct", "iterative"):
             return
+
+        # the rows are added after the edit signal is finished (the table
+        # is rebuilt: not allowed inside the signal of one of its items)
+        QtCore.QTimer.singleShot(0, lambda b=branch: self.add_branch(b))
 
         wanted = "linear system direct method" if branch == "direct" \
             else "linear system iterative method"
@@ -2556,6 +3212,7 @@ class SolverDialog(QtWidgets.QDialog):
 
         self.tabs.addTab(self.build_simulation_tab(), "Simulation")
         self.tabs.addTab(self.build_solvers_tab(), "Solvers")
+        self.tabs.addTab(self.build_initial_tab(), "Initial conditions")
         self.tabs.addTab(self.build_loss_tab(), "Loss")
         self.tabs.addTab(self.build_results_tab(), "Results")
         self.tabs.addTab(self.build_code_tab(), "Code")
@@ -2588,6 +3245,7 @@ class SolverDialog(QtWidgets.QDialog):
         self.load_simulation()
         self.refresh_solver_list()
         self.refresh_loss()
+        self.refresh_initial()
         self.refresh_results()
         self.refresh_code_list()
 
@@ -2833,6 +3491,41 @@ class SolverDialog(QtWidgets.QDialog):
 
         left.addWidget(self.harmonic_box)
 
+        # heat equation: initial condition, constant, equation lines
+
+        self.heat_box = QtWidgets.QGroupBox("Heat equation")
+        form = QtWidgets.QFormLayout(self.heat_box)
+
+        self.init_temp = QtWidgets.QLineEdit()
+        self.init_temp.setToolTip(
+            "Initial Condition: Temperature in every body (a number or an "
+            "expression, in K; empty = no initial condition). The "
+            "starting point of a transient run."
+        )
+        self.init_temp.textChanged.connect(self.on_sim_edited)
+
+        self.stefan = QtWidgets.QLineEdit()
+        self.stefan.setToolTip(
+            "Constants: Stefan Boltzmann [W/(m2 K4)], used by the "
+            "radiation boundary conditions. Empty = not written."
+        )
+        self.stefan.textChanged.connect(self.on_sim_edited)
+
+        self.equation_lines = QtWidgets.QPlainTextEdit()
+        self.equation_lines.setMaximumHeight(70)
+        self.equation_lines.setToolTip(
+            "Extra lines of the Equation sections, e.g.\n"
+            "Convection = String Computed\n"
+            "Phase Change Model = String Spatial 1"
+        )
+        self.equation_lines.textChanged.connect(self.on_sim_edited)
+
+        form.addRow("Initial temperature [K]:", self.init_temp)
+        form.addRow("Stefan Boltzmann:", self.stefan)
+        form.addRow("Extra Equation lines:", self.equation_lines)
+
+        left.addWidget(self.heat_box)
+
         self.steady_box = QtWidgets.QGroupBox("Static / harmonic")
         form = QtWidgets.QFormLayout(self.steady_box)
 
@@ -3039,6 +3732,10 @@ class SolverDialog(QtWidgets.QDialog):
         self.use_names.setChecked(bool(s["use_mesh_names"]))
         self.circuit_depth.setText(s["circuit_depth"])
 
+        self.init_temp.setText(str(s.get("initial_temperature", "")))
+        self.stefan.setText(str(s.get("stefan_boltzmann", "")))
+        self.equation_lines.setPlainText(s.get("equation_lines", ""))
+
         self.timestepping.setCurrentText(s["timestepping"])
         self.bdf_order.setValue(s["bdf_order"])
         self.newmark_beta.setText(s["newmark_beta"])
@@ -3095,6 +3792,10 @@ class SolverDialog(QtWidgets.QDialog):
         s["use_mesh_names"] = self.use_names.isChecked()
         s["circuit_depth"] = self.circuit_depth.text().strip()
 
+        s["initial_temperature"] = self.init_temp.text().strip()
+        s["stefan_boltzmann"] = self.stefan.text().strip()
+        s["equation_lines"] = self.equation_lines.toPlainText()
+
         s["timestepping"] = self.timestepping.currentText()
         s["bdf_order"] = self.bdf_order.value()
         s["newmark_beta"] = self.newmark_beta.text().strip()
@@ -3146,6 +3847,8 @@ class SolverDialog(QtWidgets.QDialog):
         self.harmonic_box.setVisible(t == "harmonic")
         self.steady_box.setVisible(t != "transient" and not scanning)
         self.scan_box.setVisible(t != "transient")
+
+        self.heat_box.setVisible(self.data["solution"] in HEAT_SOLUTIONS)
 
         self.scan_intervals.setEnabled(scanning)
         self.scan_sizes.setEnabled(scanning)
@@ -3531,6 +4234,512 @@ class SolverDialog(QtWidgets.QDialog):
     # ========================================================
     # TAB 3: LOSS
     # ========================================================
+
+    def build_initial_tab(self):
+
+        page = QtWidgets.QWidget()
+        outer = QtWidgets.QVBoxLayout(page)
+
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+
+        outer.addWidget(split)
+
+        # ---- initial conditions
+        top = QtWidgets.QWidget()
+        main = QtWidgets.QHBoxLayout(top)
+
+        left = QtWidgets.QVBoxLayout()
+
+        left.addWidget(QtWidgets.QLabel("Initial conditions:"))
+
+        self.ic_list = QtWidgets.QListWidget()
+        self.ic_list.currentRowChanged.connect(self.on_ic_selected)
+        left.addWidget(self.ic_list, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        for text, slot in (("New", self.ic_new),
+                           ("Duplicate", self.ic_duplicate),
+                           ("Delete", self.ic_delete)):
+
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+
+        left.addLayout(row)
+
+        self.ic_name = QtWidgets.QLineEdit()
+        self.ic_name.setPlaceholderText("name")
+        self.ic_name.textEdited.connect(self.on_ic_name)
+        left.addWidget(self.ic_name)
+
+        main.addLayout(left, 1)
+
+        box = QtWidgets.QGroupBox("Entities with this initial condition")
+        blay = QtWidgets.QVBoxLayout(box)
+
+        self.ic_filter = QtWidgets.QLineEdit()
+        self.ic_filter.setPlaceholderText("Filter")
+        self.ic_filter.textChanged.connect(self.apply_ic_filter)
+        blay.addWidget(self.ic_filter)
+
+        self.ic_entities = QtWidgets.QListWidget()
+        self.ic_entities.itemChanged.connect(self.on_ic_entity_toggled)
+        blay.addWidget(self.ic_entities)
+
+        note = QtWidgets.QLabel(
+            "An entity has one initial condition: ticking it here removes "
+            "it from the other ones.")
+        note.setWordWrap(True)
+        blay.addWidget(note)
+
+        main.addWidget(box, 1)
+
+        right = QtWidgets.QVBoxLayout()
+
+        right.addWidget(QtWidgets.QLabel(
+            "Keywords (value: a number, an expression, or Real / "
+            "Variable ... as in the sif):"))
+
+        self.ic_table = QtWidgets.QTableWidget(0, 3)
+        self.ic_table.setHorizontalHeaderLabels(["On", "Keyword", "Value"])
+        self.ic_table.verticalHeader().setVisible(False)
+        h = self.ic_table.horizontalHeader()
+        h.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
+        h.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        self.ic_table.setColumnWidth(1, 220)
+        self.ic_table.itemChanged.connect(self.on_ic_table_changed)
+        right.addWidget(self.ic_table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        self.ic_keyword = QtWidgets.QComboBox()
+
+        for key, value, comment in IC_CATALOG:
+            self.ic_keyword.addItem(
+                "%s   (%s)" % (key, comment) if comment else key, key)
+
+        add_k = QtWidgets.QPushButton("Add keyword")
+        add_k.clicked.connect(self.ic_add_keyword)
+
+        add_blank = QtWidgets.QPushButton("Add blank row")
+        add_blank.clicked.connect(lambda: self.ic_add_row("", ""))
+
+        remove = QtWidgets.QPushButton("Remove row")
+        remove.clicked.connect(self.ic_remove_row)
+
+        row.addWidget(self.ic_keyword, 1)
+        row.addWidget(add_k)
+        row.addWidget(add_blank)
+        row.addWidget(remove)
+
+        right.addLayout(row)
+
+        main.addLayout(right, 2)
+
+        split.addWidget(top)
+
+        # ---- constants
+        cbox = QtWidgets.QGroupBox("Constants")
+        clay = QtWidgets.QVBoxLayout(cbox)
+
+        hint = QtWidgets.QLabel(
+            "Physical constants of the model. 'Constants' writes the line in "
+            "the Constants section of the sif (Elmer keywords such as "
+            "Stefan Boltzmann, Permittivity Of Vacuum, Gravity(4)); "
+            "'Parameter' writes $ name = value, to use in expressions "
+            "(e.g. Real $ 2*mu0)."
+        )
+        hint.setWordWrap(True)
+        clay.addWidget(hint)
+
+        self.const_table = QtWidgets.QTableWidget(0, 5)
+        self.const_table.setHorizontalHeaderLabels(
+            ["On", "Name", "Value", "Unit / comment", "Written as"])
+        self.const_table.verticalHeader().setVisible(False)
+        h = self.const_table.horizontalHeader()
+        h.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
+        h.setSectionResizeMode(2, QtWidgets.QHeaderView.Interactive)
+        h.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+        h.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeToContents)
+        self.const_table.setColumnWidth(1, 240)
+        self.const_table.setColumnWidth(2, 180)
+        self.const_table.itemChanged.connect(self.on_const_changed)
+        clay.addWidget(self.const_table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+
+        add_c = QtWidgets.QPushButton("Add constant...")
+        add_c.setToolTip("Choose from a list of physical constants")
+        add_c.clicked.connect(self.const_add)
+
+        add_cb = QtWidgets.QPushButton("Add blank row")
+        add_cb.clicked.connect(
+            lambda: self.const_add_row(
+                {"on": True, "name": "", "value": "", "comment": "",
+                 "target": "parameter"}, store=True))
+
+        rem_c = QtWidgets.QPushButton("Remove row")
+        rem_c.clicked.connect(self.const_remove)
+
+        row.addWidget(add_c)
+        row.addWidget(add_cb)
+        row.addWidget(rem_c)
+        row.addStretch(1)
+
+        clay.addLayout(row)
+
+        split.addWidget(cbox)
+
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+
+        self.ic_loading = False
+
+        return page
+
+    # --------------------------------------------------------
+
+    def ic_conditions(self):
+        return self.data["initial"]["conditions"]
+
+    def ic_current(self):
+
+        r = self.ic_list.currentRow()
+
+        conds = self.ic_conditions()
+
+        return conds[r] if 0 <= r < len(conds) else None
+
+    def refresh_initial(self, select=0):
+
+        self.ic_loading = True
+
+        self.ic_list.clear()
+
+        for ic in self.ic_conditions():
+            self.ic_list.addItem(ic["name"])
+
+        if self.ic_list.count():
+            self.ic_list.setCurrentRow(
+                min(max(select, 0), self.ic_list.count() - 1))
+
+        self.ic_loading = False
+
+        self.on_ic_selected(self.ic_list.currentRow())
+
+        # constants
+        self.ic_loading = True
+
+        self.const_table.setRowCount(0)
+
+        for c in self.data["initial"]["constants"]:
+            self.const_add_row(c, store=False)
+
+        self.ic_loading = False
+
+    def on_ic_selected(self, row):
+
+        if self.ic_loading:
+            return
+
+        self.ic_loading = True
+
+        ic = self.ic_current()
+
+        enable = ic is not None
+
+        for w in (self.ic_name, self.ic_entities, self.ic_table,
+                  self.ic_filter, self.ic_keyword):
+            w.setEnabled(enable)
+
+        self.ic_name.setText(ic["name"] if ic else "")
+
+        self.ic_table.setRowCount(0)
+
+        if ic:
+            for o in ic["options"]:
+                self.ic_add_row(o["key"], o["value"], on=o.get("on", True),
+                                store=False)
+
+        self.ic_entities.clear()
+
+        if ic:
+
+            for e in get_surface_entities(self.doc()):
+
+                item = QtWidgets.QListWidgetItem(entity_label(e))
+                item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item.setCheckState(
+                    QtCore.Qt.Checked if e.Name in ic["entities"]
+                    else QtCore.Qt.Unchecked)
+                item.setData(QtCore.Qt.UserRole, e.Name)
+
+                # used by another initial condition
+                for other in self.ic_conditions():
+                    if other is not ic and e.Name in other["entities"]:
+                        item.setToolTip("Now in: " + other["name"])
+
+                self.ic_entities.addItem(item)
+
+            if self.ic_entities.count() == 0:
+                self.ic_entities.addItem(
+                    "No Surface entities yet: create them with "
+                    "ElmerEntities.FCMacro.")
+                self.ic_entities.item(0).setFlags(QtCore.Qt.NoItemFlags)
+
+        self.ic_loading = False
+
+        self.apply_ic_filter()
+
+    def apply_ic_filter(self):
+
+        text = self.ic_filter.text().strip().lower()
+
+        for i in range(self.ic_entities.count()):
+            item = self.ic_entities.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def ic_new(self):
+
+        names = {ic["name"] for ic in self.ic_conditions()}
+
+        n = 1
+
+        while "IC%d" % n in names:
+            n += 1
+
+        self.ic_conditions().append({
+            "name": "IC%d" % n,
+            "entities": [],
+            "options": [{"on": True, "key": "Temperature",
+                         "value": "293.15"}],
+        })
+
+        self.persist()
+        self.refresh_initial(len(self.ic_conditions()) - 1)
+
+    def ic_duplicate(self):
+
+        ic = self.ic_current()
+
+        if ic is None:
+            return
+
+        new = json.loads(json.dumps(ic))
+        new["name"] += "_copy"
+        new["entities"] = []
+
+        self.ic_conditions().append(new)
+
+        self.persist()
+        self.refresh_initial(len(self.ic_conditions()) - 1)
+
+    def ic_delete(self):
+
+        r = self.ic_list.currentRow()
+
+        if 0 <= r < len(self.ic_conditions()):
+            del self.ic_conditions()[r]
+            self.persist()
+            self.refresh_initial(r)
+
+    def on_ic_name(self, text):
+
+        ic = self.ic_current()
+
+        if ic is None or self.ic_loading:
+            return
+
+        ic["name"] = text.strip() or "IC"
+
+        self.ic_list.item(self.ic_list.currentRow()).setText(ic["name"])
+
+        self.persist()
+
+    def on_ic_entity_toggled(self, item):
+
+        ic = self.ic_current()
+
+        name = item.data(QtCore.Qt.UserRole)
+
+        if ic is None or not name or self.ic_loading:
+            return
+
+        if item.checkState() == QtCore.Qt.Checked:
+
+            for other in self.ic_conditions():
+                if other is not ic and name in other["entities"]:
+                    other["entities"].remove(name)
+
+            if name not in ic["entities"]:
+                ic["entities"].append(name)
+
+        elif name in ic["entities"]:
+            ic["entities"].remove(name)
+
+        self.persist()
+
+    def ic_add_row(self, key, value, on=True, store=True):
+
+        t = self.ic_table
+
+        was = self.ic_loading
+        self.ic_loading = True
+
+        r = t.rowCount()
+        t.insertRow(r)
+
+        chk = QtWidgets.QTableWidgetItem("")
+        chk.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+        chk.setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
+
+        t.setItem(r, 0, chk)
+        t.setItem(r, 1, QtWidgets.QTableWidgetItem(key))
+        t.setItem(r, 2, QtWidgets.QTableWidgetItem(value))
+
+        self.ic_loading = was
+
+        if store:
+            self.on_ic_table_changed()
+
+    def ic_add_keyword(self):
+
+        key = self.ic_keyword.currentData()
+
+        for k, value, _c in IC_CATALOG:
+            if k == key:
+                self.ic_add_row(k, value)
+                return
+
+    def ic_remove_row(self):
+
+        r = self.ic_table.currentRow()
+
+        if r >= 0:
+            self.ic_table.removeRow(r)
+            self.on_ic_table_changed()
+
+    def on_ic_table_changed(self, *args):
+
+        ic = self.ic_current()
+
+        if ic is None or self.ic_loading:
+            return
+
+        t = self.ic_table
+
+        ic["options"] = [
+            {
+                "on": t.item(r, 0).checkState() == QtCore.Qt.Checked,
+                "key": t.item(r, 1).text().strip(),
+                "value": t.item(r, 2).text().strip(),
+            }
+            for r in range(t.rowCount())
+        ]
+
+        self.persist()
+
+    # ---- constants
+
+    def const_add_row(self, c, store=True):
+
+        t = self.const_table
+
+        was = self.ic_loading
+        self.ic_loading = True
+
+        r = t.rowCount()
+        t.insertRow(r)
+
+        chk = QtWidgets.QTableWidgetItem("")
+        chk.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+        chk.setCheckState(
+            QtCore.Qt.Checked if c.get("on", True) else QtCore.Qt.Unchecked)
+
+        t.setItem(r, 0, chk)
+        t.setItem(r, 1, QtWidgets.QTableWidgetItem(c.get("name", "")))
+        t.setItem(r, 2, QtWidgets.QTableWidgetItem(str(c.get("value", ""))))
+        t.setItem(r, 3, QtWidgets.QTableWidgetItem(c.get("comment", "")))
+
+        combo = QtWidgets.QComboBox()
+        combo.addItem("Constants", "constants")
+        combo.addItem("Parameter ($)", "parameter")
+        combo.setCurrentIndex(1 if c.get("target") == "parameter" else 0)
+        combo.currentIndexChanged.connect(self.on_const_changed)
+
+        t.setCellWidget(r, 4, combo)
+
+        self.ic_loading = was
+
+        if store:
+            self.on_const_changed()
+
+    def const_add(self):
+
+        dlg = ConstantDialog(self)
+
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+
+        have = {c["name"].lower() for c in self.data["initial"]["constants"]}
+
+        for name, sym, value, unit, key in dlg.chosen():
+
+            cname = key or sym
+
+            if cname.lower() in have:
+                continue
+
+            self.const_add_row({
+                "on": True, "name": cname, "value": value,
+                "comment": "%s [%s]" % (name, unit) if unit else name,
+                "target": "constants" if key else "parameter",
+            }, store=False)
+
+            have.add(cname.lower())
+
+        self.const_table.scrollToBottom()
+
+        self.on_const_changed()
+
+    def const_remove(self):
+
+        r = self.const_table.currentRow()
+
+        if r >= 0:
+            self.const_table.removeRow(r)
+            self.on_const_changed()
+
+    def on_const_changed(self, *args):
+
+        if self.ic_loading:
+            return
+
+        t = self.const_table
+
+        out = []
+
+        for r in range(t.rowCount()):
+
+            combo = t.cellWidget(r, 4)
+
+            out.append({
+                "on": t.item(r, 0).checkState() == QtCore.Qt.Checked,
+                "name": t.item(r, 1).text().strip(),
+                "value": t.item(r, 2).text().strip(),
+                "comment": t.item(r, 3).text().strip(),
+                "target": combo.currentData() if combo else "parameter",
+            })
+
+        self.data["initial"]["constants"] = out
+
+        self.persist()
+        self.update_sim_preview()
+
+    # --------------------------------------------------------
 
     def build_loss_tab(self):
 

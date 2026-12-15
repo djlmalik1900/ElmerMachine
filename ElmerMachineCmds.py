@@ -61,6 +61,9 @@ SOLVE = [
      "Mesh generator", "Gmsh + ElmerGrid mesh, local sizes per entity"),
     ("ElmerMachine_WriteRun", "ElmerWriteRun.FCMacro", "ElmerWriteRun",
      "Write case and run", "Write case.sif and run ElmerSolver (threads or MPI)"),
+    ("ElmerMachine_Parametric", "ElmerParametric.FCMacro", "ElmerParametric",
+     "Parametric study", "Run many cases with other values (current, angle, "
+     "circuit R/L/C, materials ...), numbered results, table and plot"),
     ("ElmerMachine_Plot", "ElmerPlot.FCMacro", "ElmerPlot",
      "Plot results", "Analyze and plot circuit_output.dat"),
 ]

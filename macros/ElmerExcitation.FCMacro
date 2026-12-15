@@ -92,8 +92,40 @@ BF_TEMPLATES = [
      "Magnetization 1 = Real 0\n"
      "Magnetization 2 = Real 900000\n"
      "Magnetization 3 = Real 0"),
-    ("Heat source",
+    ("Heat source (W/kg: per unit MASS in Elmer)",
      "Heat Source = Real 1e5"),
+    ("Heat: power density W/m3 (divided by the density)",
+     "! q [W/m3]  ->  Heat Source [W/kg] = q / density\n"
+     "$ q = 1e6\n"
+     "$ rho = 7800\n"
+     "Heat Source = Real $ q/rho"),
+    ("Heat: power [W] in the body (divided by the mass)",
+     "! P [W] / (volume * density); fix volume and rho here\n"
+     "$ P = 1000\n"
+     "$ vol = 1e-3\n"
+     "$ rho = 7800\n"
+     "Heat Source = Real $ P/(vol*rho)"),
+    ("Heat: heat source, time dependent (switch on at 1 s)",
+     "Heat Source = Variable time\n"
+     "  Real MATC \"(tx > 1) * 1e5\""),
+    ("Heat: heat source function of the temperature",
+     "Heat Source = Variable Temperature\n"
+     "  Real MATC \"1e5*(1 + 0.004*(tx - 293.15))\""),
+    ("Heat: integral heat source (total power [W] of the body)",
+     "Integral Heat Source = Real 1000"),
+    ("Heat: friction heat",
+     "Friction Heat = Logical True"),
+    ("Heat: smart heater (thermostat)",
+     "Smart Heater Control = Logical True\n"
+     "Heat Source = Real 1e5"),
+    ("Heat: temperature limits (needs Apply Limiter in the heat solver)",
+     "Temperature Lower Limit = Real 273.15\n"
+     "Temperature Upper Limit = Real 400"),
+    ("Heat: blood perfusion (Pennes bioheat)",
+     "Perfusion Rate = Real 0.01\n"
+     "Perfusion Reference Temperature = Real 310.15\n"
+     "Perfusion Density = Real 1050\n"
+     "Perfusion Heat Capacity = Real 3600"),
     ("Joule heat for the heat equation (induction heating)",
      "Joule Heat = Logical True"),
     ("Heat source from the Joule heating field (induction heating)",
@@ -1355,6 +1387,25 @@ def patch_3d_coils(text, coils):
                 + "\n".join(variables) + "\n\n" + text)
 
     return text, patched, missing, notes
+
+
+SYMMETRY_COEFFICIENT_PATTERN = re.compile(
+    r"^([ \t]*)Symmetry Coefficient([ \t]*=)", re.M | re.I)
+
+
+def patch_2d_symmetry(text):
+    """
+    2D coils with a symmetry sector: the circuit builder writes
+        Symmetry Coefficient = Real $ 1/Ns_<name>
+    ElmerSolver (as for the 3D coils) wants
+        Circuit Equation Voltage Factor = Real $ 1/Ns_<name>
+    Returns (new text, number of lines changed).
+    """
+
+    return SYMMETRY_COEFFICIENT_PATTERN.subn(
+        lambda m: m.group(1) + "Circuit Equation Voltage Factor" + m.group(2),
+        text
+    )
 
 
 def coil_sector(c, general):
@@ -4199,6 +4250,18 @@ class ExcitationDialog(QtWidgets.QDialog):
 
             notes.extend(more)
 
+        # 2c) 2D coils: voltage factor instead of the symmetry coefficient
+
+        if not is3d:
+
+            text, changed = patch_2d_symmetry(text)
+
+            if changed:
+                notes.append(
+                    "Symmetry Coefficient -> Circuit Equation Voltage "
+                    "Factor (%d line(s)) in circuit.definitions" % changed
+                )
+
         # 3) number of circuits
 
         total = n_circuits + (1 if has_cage else 0)
@@ -4850,7 +4913,8 @@ class ExcitationDialog(QtWidgets.QDialog):
             "MATC allowed). They are written to <project>/excitations/"
             "<name>.sif and belong to the entities ticked below. The "
             "voltage / current sources of circuits are in the Circuits "
-            "tab."
+            "tab. Heat equation: Elmer's Heat Source is per unit MASS "
+            "[W/kg]; see the Heat templates."
         )
         hint.setWordWrap(True)
 

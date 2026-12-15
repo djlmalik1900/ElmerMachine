@@ -1162,7 +1162,29 @@ def build_case(project, mesh_dir, opts):
     add("End", "")
 
     # ---- constants
-    add("Constants", *CONSTANTS_LINES, "End", "")
+    stefan = str(sol.get("stefan_boltzmann", "")).strip()
+    t_init = str(sol.get("initial_temperature", "")).strip()
+    eq_extra = [l.rstrip() for l in str(sol.get("equation_lines", "")
+                                         ).splitlines() if l.strip()]
+
+    const = list(CONSTANTS_LINES)
+
+    # constants of the Initial conditions tab (they win over the others)
+    for line in sol.get("constants", []):
+
+        key = line.split("=")[0].strip().lower()
+
+        const = [c for c in const if c.split("=")[0].strip().lower() != key]
+        const.append(line)
+
+    if stefan and not any(
+            c.split("=")[0].strip().lower() == "stefan boltzmann"
+            for c in const):
+        const.append("  Stefan Boltzmann = %s" % (
+            stefan if re.match(r"^\s*(real|\$)", stefan, re.I)
+            else "Real " + stefan))
+
+    add("Constants", *const, "End", "")
 
     # ---- solvers and equations
     section("Solvers")
@@ -1187,9 +1209,45 @@ def build_case(project, mesh_dir, opts):
             "  Active Solvers(%d) = %s" % (
                 len(keys), " ".join(str(number_of[k]) for k in keys)
             ),
+            *[(l if l.startswith(" ") else "  " + l) for l in eq_extra],
             "End",
             ""
         )
+
+    # ---- initial conditions: 1 = the global temperature (heat), the
+    # next ones are those of the Initial conditions tab (per entity)
+    t_line = "  Temperature = %s" % (
+        t_init if re.match(r"^\s*(real|\$)", t_init, re.I)
+        else "Real " + t_init) if t_init else ""
+
+    user_ic = [ic for ic in sol.get("initial_conditions", []) if ic["lines"]]
+
+    if t_init or user_ic:
+
+        section("Initial conditions")
+
+    if t_init:
+        add("Initial Condition 1", t_line, "End", "")
+
+    next_ic = 2 if t_init else 1
+
+    for ic in user_ic:
+
+        lines = list(ic["lines"])
+
+        # the global temperature stays when the condition has none
+        if t_line and not any(
+                l.split("=")[0].strip().lower() == "temperature"
+                for l in lines):
+            lines.insert(0, t_line)
+
+        add("! %s" % ic["name"], "Initial Condition %d" % next_ic,
+            *lines, "End", "")
+
+        for e in check(ic["entities"], "Initial condition " + ic["name"]):
+            B[e]["ic"] = next_ic
+
+        next_ic += 1
 
     # ---- body forces
     if forces or reserve_bf1:
@@ -1264,6 +1322,11 @@ def build_case(project, mesh_dir, opts):
             "  Material = Integer %d" % b["material"],
             "  Equation = Integer %d" % equation_of[sig],
         )
+
+        if b.get("ic"):
+            add("  Initial Condition = Integer %d" % b["ic"])
+        elif t_init:
+            add("  Initial Condition = Integer 1")
 
         if b["body_force"] is not None:
             add("  Body Force = Integer %d" % b["body_force"])
@@ -1537,6 +1600,33 @@ def mortar_boundary_ids(text):
 # DIALOG
 # ------------------------------------------------------------
 
+def scrolled(widget):
+    """A page in a scroll area: the window can be made small (laptops,
+    Windows) and the buttons below it stay reachable."""
+
+    area = QtWidgets.QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.NoFrame)
+    area.setWidget(widget)
+
+    return area
+
+
+def fit_window(dialog, width, height, min_width=560, min_height=420):
+    """Resizable window that never starts larger than the screen."""
+
+    dialog.setMinimumSize(min_width, min_height)
+
+    try:
+        avail = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        width = min(width, int(avail.width() * 0.95))
+        height = min(height, int(avail.height() * 0.90))
+    except Exception:
+        pass
+
+    dialog.resize(width, height)
+
+
 class WriteRunDialog(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
@@ -1544,7 +1634,7 @@ class WriteRunDialog(QtWidgets.QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Elmer Write and Run")
-        self.setMinimumSize(900, 680)
+        fit_window(self, 900, 680)
 
         doc = App.ActiveDocument
 
@@ -1668,8 +1758,10 @@ class WriteRunDialog(QtWidgets.QDialog):
         ))
 
         self.tabs.addTab(self.log, "Log")
-        self.tabs.addTab(self.build_options_tab(st), "Options")
-        self.tabs.addTab(self.build_parallel_tab(st), "Parallel")
+        self.log.setMinimumHeight(120)
+
+        self.tabs.addTab(scrolled(self.build_options_tab(st)), "Options")
+        self.tabs.addTab(scrolled(self.build_parallel_tab(st)), "Parallel")
 
         layout.addWidget(self.tabs, 1)
 

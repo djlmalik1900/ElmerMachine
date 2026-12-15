@@ -16,6 +16,12 @@
 #     * Potential, Electric infinity, Electric flux, Capacitance body
 #     * "Calculate Electric Force" can be added to any of them (for the
 #       electric force solver: it marks the electrode)
+# Tab "Heat"  (heat equation, HeatSolver)
+#     * Temperature (Dirichlet), heat flux, convection (h and external
+#       temperature), radiation (idealized / diffuse gray), smart heater
+#     * "Merge into" puts the heat lines in another boundary condition
+#       (e.g. A = 0 and a convection on the same outer boundary: Elmer
+#       allows only one boundary condition per boundary)
 # Tab "Code"
 #     * boundary condition lines written directly
 #
@@ -53,17 +59,19 @@ ENTITY_GEOM_PROP = "Geometry"
 
 DEFAULT_PROJECTS = os.path.expanduser("~/ElmerProjects")
 
-KINDS = ["magnetic", "electrostatic", "code"]
+KINDS = ["magnetic", "electrostatic", "heat", "code"]
 
 KIND_TITLES = {
     "magnetic": "Magnetic",
     "electrostatic": "Electrostatic",
+    "heat": "Heat",
     "code": "Code",
 }
 
 DEFAULT_TYPE = {
     "magnetic": "dirichlet",
     "electrostatic": "potential",
+    "heat": "temperature",
     "code": "code",
 }
 
@@ -84,9 +92,39 @@ TYPES = {
         ("capacitance", "Capacitance body = number"),
         ("plain", "Plain:  name only"),
     ],
+    "heat": [
+        ("temperature", "Temperature = value  (Dirichlet)"),
+        ("heat_flux", "Heat flux / convection / radiation"),
+        ("smart_heater", "Smart heater boundary (temperature monitor)"),
+        ("plain", "Plain:  name only (zero flux)"),
+    ],
     "code": [
         ("code", "Lines written as they are"),
     ],
+}
+
+RADIATION_MODES = [
+    ("None", "None"),
+    ("Idealized", "Idealized  (to an external temperature)"),
+    ("Diffuse Gray", "Diffuse Gray  (view factors, closed surfaces)"),
+]
+
+# the options of the heat boundary conditions
+HEAT_DEFAULTS = {
+    "flux_on": False,       # Heat Flux BC + Heat Flux
+    "flux": "0",
+    "conv_on": False,       # Heat Transfer Coefficient + External Temperature
+    "h": "10",
+    "text": "293.15",
+    "rad": "None",          # Radiation = Idealized / Diffuse Gray
+    "rad_text": "",         # Radiation External Temperature
+    "emissivity": "",
+    "transmissivity": "",
+    "rad_bnd": 0,           # Radiation Boundary (0 = not written)
+    "rad_open": False,      # Radiation Boundary Open
+    "rad_target": "",       # Radiation Target Body
+    "radiator": False,      # Radiator BC
+    "sh_temp": "",          # Smart Heater Temperature
 }
 
 PROJECTORS = [
@@ -297,6 +335,45 @@ def solver_variable():
     return name
 
 
+def heat_variable():
+    """Name of the temperature: the Variable of the heat solver."""
+
+    name = "Temperature"
+
+    try:
+
+        loaded = json.loads(
+            App.ActiveDocument.getObject("ElmerSolverData").SolverData)
+
+        heat_only = str(loaded.get("solution", "")).startswith("heat")
+
+        for s in loaded["solvers"]:
+
+            if s["id"] != ("main" if heat_only else "heat"):
+                continue
+
+            for o in s["options"]:
+
+                if o["key"].strip().lower() == "variable" and o["on"]:
+
+                    v = o["value"].strip()
+
+                    m = re.search(r'"([^"]*)"', v)
+
+                    t = m.group(1) if m else re.sub(
+                        r"^string\s+", "", v, flags=re.I)
+
+                    t = t.split("[")[0].strip()
+
+                    if t:
+                        name = t
+
+    except Exception:
+        pass
+
+    return name
+
+
 def new_bc(kind, name, bc_type=None, uid=0):
 
     return {
@@ -326,6 +403,8 @@ def new_bc(kind, name, bc_type=None, uid=0):
         "extruded_strong": False,
         "skew": "",
         "extra": "",            # extra lines (code: all the lines)
+        "heat": dict(HEAT_DEFAULTS),    # heat boundary conditions
+        "merge_into": "",       # heat: name of the BC that gets these lines
         "entities": [],         # Curve entity object names
     }
 
@@ -345,10 +424,26 @@ def add_bc(data, kind, name, bc_type=None):
     return bc
 
 
-def ordered_bcs(data):
-    """Boundary conditions in numbering order."""
+def merged_into(data, bc):
+    """The boundary condition that receives the lines of bc, or None."""
 
-    indexed = list(enumerate(data["bcs"]))
+    target = (bc.get("merge_into") or "").strip()
+
+    if not target or target == bc["name"]:
+        return None
+
+    for other in data["bcs"]:
+        if other["name"] == target and not other.get("merge_into"):
+            return other
+
+    return None
+
+
+def ordered_bcs(data):
+    """Boundary conditions in numbering order (merged ones have none)."""
+
+    indexed = [(i, b) for i, b in enumerate(data["bcs"])
+               if merged_into(data, b) is None]
 
     indexed.sort(key=lambda t: (KINDS.index(t[1]["kind"]), t[0]))
 
@@ -377,8 +472,82 @@ def value_lines(keyword, value):
     ]
 
 
-def bc_lines(bc, numbers):
-    """Property lines of a boundary condition (without Target)."""
+def real_or_time(keyword, value):
+    """'Keyword = Real v', a MATC expression of tx, or a variable name."""
+
+    return value_lines(keyword, value)
+
+
+def heat_lines(bc):
+    """Property lines of a heat boundary condition (without the Name)."""
+
+    L = []
+
+    t = bc["type"]
+
+    h = dict(HEAT_DEFAULTS)
+    h.update(bc.get("heat") or {})
+
+    if t == "temperature":
+
+        L += value_lines(bc.get("var", "").strip() or heat_variable(),
+                         bc["value"])
+
+    elif t == "heat_flux":
+
+        if h["flux_on"] or h["conv_on"]:
+            L.append("  Heat Flux BC = Logical True")
+
+        if h["flux_on"]:
+            L += value_lines("Heat Flux", h["flux"])
+
+        if h["conv_on"]:
+            L += value_lines("Heat Transfer Coefficient", h["h"])
+            L += value_lines("External Temperature", h["text"])
+
+        if h["rad"] != "None":
+
+            L.append("  Radiation = %s" % h["rad"])
+
+            if str(h["rad_text"]).strip():
+                L += value_lines("Radiation External Temperature",
+                                 str(h["rad_text"]))
+
+            if str(h["emissivity"]).strip():
+                L += value_lines("Emissivity", str(h["emissivity"]))
+
+            if str(h["transmissivity"]).strip():
+                L += value_lines("Transmissivity", str(h["transmissivity"]))
+
+            if int(h.get("rad_bnd") or 0) > 0:
+                L.append("  Radiation Boundary = Integer %d"
+                         % int(h["rad_bnd"]))
+
+            if h["rad_open"]:
+                L.append("  Radiation Boundary Open = Logical True")
+
+            if str(h["rad_target"]).strip():
+                L.append("  Radiation Target Body = Integer %s"
+                         % str(h["rad_target"]).strip())
+
+        if h["radiator"]:
+            L.append("  Radiator BC = Logical True")
+
+    elif t == "smart_heater":
+
+        L.append("  Smart Heater Boundary = Logical True")
+
+        if str(h["sh_temp"]).strip():
+            L += value_lines("Smart Heater Temperature", str(h["sh_temp"]))
+
+    return L
+
+
+def bc_lines(bc, numbers, data=None):
+    """
+    Property lines of a boundary condition (without Target). With data,
+    the heat boundary conditions merged into this one are added.
+    """
 
     L = ["  Name = %s" % bc["name"]]
 
@@ -492,11 +661,29 @@ def bc_lines(bc, numbers):
         if bc.get("force"):
             L.append("  Calculate Electric Force = Logical True")
 
+    elif kind == "heat":
+
+        L += heat_lines(bc)
+
     for line in bc["extra"].splitlines():
 
         if line.strip():
             L.append("  " + line.strip() if not line.startswith(" ")
                      else line.rstrip())
+
+    if data is not None:
+
+        for other in data["bcs"]:
+
+            if other is not bc and merged_into(data, other) is bc:
+
+                L.append("  ! ---- merged from '%s'" % other["name"])
+
+                L += heat_lines(other)
+
+                for line in other["extra"].splitlines():
+                    if line.strip():
+                        L.append("  " + line.strip())
 
     return "\n".join(L) + "\n"
 
@@ -530,6 +717,19 @@ def validate_bcs(data):
 
         nm = bc["name"]
 
+        target = (bc.get("merge_into") or "").strip()
+
+        if target:
+
+            if target == nm or target not in names:
+                errors.append("'%s': 'Merge into' = '%s' does not exist."
+                              % (nm, target))
+            elif names[target].get("merge_into"):
+                errors.append("'%s': '%s' is itself merged into another "
+                              "boundary condition." % (nm, target))
+
+            continue        # its lines go to the other boundary condition
+
         if not bc["entities"]:
             errors.append("'%s' has no entity assigned." % nm)
 
@@ -541,6 +741,32 @@ def validate_bcs(data):
                     "'%s' and '%s'." % (bc["kind"], used[key], nm)
                 )
             used[key] = nm
+
+    # Elmer has one boundary condition per boundary: a heat condition and
+    # another one on the same entity must be merged
+    owners = {}
+
+    for bc in data["bcs"]:
+
+        if (bc.get("merge_into") or "").strip():
+            continue
+
+        for e in bc["entities"]:
+            owners.setdefault(e, []).append(bc)
+
+    for e, lst in owners.items():
+
+        kinds = {b["kind"] for b in lst}
+
+        if "heat" in kinds and len(kinds) > 1:
+
+            errors.append(
+                "One entity has a heat boundary condition and another "
+                "one ('%s'): Elmer takes one condition per boundary. "
+                "Use 'Merge into' in the heat condition and leave its "
+                "entities empty." % "', '".join(b["name"] for b in lst)
+            )
+            break
 
         if bc["kind"] == "magnetic" and bc["type"] in MORTAR_TYPES:
 
@@ -581,7 +807,7 @@ def boundaries_text(data, ids_of):
         out += "  Target Boundaries(%d) = %s\n" % (
             len(ids), " ".join(str(i) for i in ids)
         )
-        out += bc_lines(bc, numbers)
+        out += bc_lines(bc, numbers, data)
         out += "End\n\n"
 
     return out
@@ -717,7 +943,7 @@ def write_boundary_files(data, folder, ids_of, labels_of):
 
     for n, bc in enumerate(ordered_bcs(data), start=1):
 
-        lines = bc_lines(bc, numbers)
+        lines = bc_lines(bc, numbers, data)
 
         fname = "%s.sif" % clean_name(bc["name"])
 
@@ -805,6 +1031,33 @@ class PairDialog(QtWidgets.QDialog):
 # MAIN DIALOG
 # ------------------------------------------------------------
 
+def scrolled(widget):
+    """A page in a scroll area: the window can be made small and the
+    buttons below it stay reachable."""
+
+    area = QtWidgets.QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.NoFrame)
+    area.setWidget(widget)
+
+    return area
+
+
+def fit_window(dialog, width, height, min_width=700, min_height=480):
+    """Resizable window that never starts larger than the screen."""
+
+    dialog.setMinimumSize(min_width, min_height)
+
+    try:
+        avail = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        width = min(width, int(avail.width() * 0.95))
+        height = min(height, int(avail.height() * 0.90))
+    except Exception:
+        pass
+
+    dialog.resize(width, height)
+
+
 class BoundaryDialog(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
@@ -812,7 +1065,7 @@ class BoundaryDialog(QtWidgets.QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Elmer Boundary Conditions")
-        self.setMinimumSize(1300, 760)
+        fit_window(self, 1300, 760, 700, 480)
 
         self.data = load_data(self.doc())
 
@@ -864,7 +1117,8 @@ class BoundaryDialog(QtWidgets.QDialog):
         self.tabs = QtWidgets.QTabWidget()
 
         for kind in KINDS:
-            self.tabs.addTab(self.build_page(kind), KIND_TITLES[kind])
+            self.tabs.addTab(scrolled(self.build_page(kind)),
+                             KIND_TITLES[kind])
 
         layout.addWidget(self.tabs, 1)
 
@@ -1084,6 +1338,105 @@ class BoundaryDialog(QtWidgets.QDialog):
         )
         right.addWidget(p.jfix)
 
+        # ---- merge (heat) -------------------------------------------
+
+        p.merge = QtWidgets.QComboBox()
+        p.merge.setToolTip(
+            "Elmer takes ONE boundary condition per boundary. To give a "
+            "boundary a heat condition AND e.g. A = 0, choose here the "
+            "other boundary condition: the heat lines are written inside "
+            "it, and this one needs no entity."
+        )
+        p.merge_row = self.row("Merge into:", p.merge)
+        right.addWidget(p.merge_row)
+
+        # ---- heat options -------------------------------------------
+
+        p.heat_box = QtWidgets.QGroupBox("Heat flux, convection, radiation")
+        hlay = QtWidgets.QVBoxLayout(p.heat_box)
+
+        def hrow(check_text, edit, tip=""):
+
+            w = QtWidgets.QWidget()
+            lay = QtWidgets.QHBoxLayout(w)
+            lay.setContentsMargins(0, 0, 0, 0)
+
+            if isinstance(check_text, QtWidgets.QCheckBox):
+                lay.addWidget(check_text)
+            else:
+                lay.addWidget(QtWidgets.QLabel(check_text))
+
+            lay.addWidget(edit, 1)
+
+            if tip:
+                w.setToolTip(tip)
+
+            return w
+
+        p.h_flux_on = QtWidgets.QCheckBox("Heat flux [W/m2]")
+        p.h_flux = QtWidgets.QLineEdit("0")
+        p.h_flux_row = hrow(
+            p.h_flux_on, p.h_flux,
+            "Heat Flux BC = True and Heat Flux = value (into the body "
+            "when positive). A number or a MATC expression of tx.")
+
+        p.h_conv_on = QtWidgets.QCheckBox(
+            "Convection: heat transfer coefficient h [W/m2K]")
+        p.h_h = QtWidgets.QLineEdit("10")
+        p.h_conv_row = hrow(
+            p.h_conv_on, p.h_h,
+            "-k dT/dn = h (T - T_ext)")
+
+        p.h_text = QtWidgets.QLineEdit("293.15")
+        p.h_text_row = hrow("      External temperature [K]:", p.h_text)
+
+        p.h_rad = QtWidgets.QComboBox()
+
+        for key, label in RADIATION_MODES:
+            p.h_rad.addItem(label, key)
+
+        p.h_rad_row = self.row("Radiation:", p.h_rad)
+
+        p.h_rad_text = QtWidgets.QLineEdit("")
+        p.h_rad_text.setPlaceholderText(
+            "empty = the external temperature of the convection")
+        p.h_rad_text_row = hrow("Radiation external temperature [K]:",
+                                p.h_rad_text)
+
+        p.h_emis = QtWidgets.QLineEdit("")
+        p.h_emis.setPlaceholderText("empty = from the material (Emissivity)")
+        p.h_emis_row = hrow("Emissivity:", p.h_emis)
+
+        p.h_trans = QtWidgets.QLineEdit("")
+        p.h_trans_row = hrow("Transmissivity (optional):", p.h_trans)
+
+        p.h_rad_bnd = QtWidgets.QSpinBox()
+        p.h_rad_bnd.setRange(0, 99)
+        p.h_rad_bnd.setSpecialValueText("not written")
+        p.h_rad_bnd_row = hrow(
+            "Radiation Boundary (group of closed surfaces):", p.h_rad_bnd)
+
+        p.h_rad_open = QtWidgets.QCheckBox(
+            "Radiation Boundary Open  (partly open closure)")
+
+        p.h_rad_target = QtWidgets.QLineEdit("")
+        p.h_rad_target.setPlaceholderText("body number, -1 = outside")
+        p.h_rad_target_row = hrow("Radiation Target Body:", p.h_rad_target)
+
+        p.h_radiator = QtWidgets.QCheckBox(
+            "Radiator BC  (this boundary is heated by 'radiators')")
+
+        p.h_sh_temp = QtWidgets.QLineEdit("")
+        p.h_sh_row = hrow("Smart Heater Temperature [K]:", p.h_sh_temp)
+
+        for w in (p.h_flux_row, p.h_conv_row, p.h_text_row, p.h_rad_row,
+                  p.h_rad_text_row, p.h_emis_row, p.h_trans_row,
+                  p.h_rad_bnd_row, p.h_rad_open, p.h_rad_target_row,
+                  p.h_radiator, p.h_sh_row):
+            hlay.addWidget(w)
+
+        right.addWidget(p.heat_box)
+
         # ---- mortar options ---------------------------------------
 
         p.plain_a = QtWidgets.QCheckBox(
@@ -1294,6 +1647,20 @@ class BoundaryDialog(QtWidgets.QDialog):
         p.galerkin.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
         p.extra.textChanged.connect(lambda k=kind: self.on_edited(k))
 
+        for w in (p.h_flux, p.h_h, p.h_text, p.h_rad_text, p.h_emis,
+                  p.h_trans, p.h_rad_target, p.h_sh_temp):
+            w.textChanged.connect(lambda _t, k=kind: self.on_edited(k))
+
+        for w in (p.h_flux_on, p.h_conv_on, p.h_rad_open, p.h_radiator):
+            w.stateChanged.connect(lambda _s, k=kind: self.on_edited(k))
+
+        for w in (p.h_rad, p.merge):
+            w.currentIndexChanged.connect(
+                lambda _i, k=kind: self.on_edited(k))
+
+        p.h_rad_bnd.valueChanged.connect(
+            lambda _v, k=kind: self.on_edited(k))
+
         self.pages[kind] = p
 
         return page
@@ -1346,6 +1713,35 @@ class BoundaryDialog(QtWidgets.QDialog):
 
             return text + (" + force" if bc.get("force") else "")
 
+        if bc["kind"] == "heat":
+
+            if (bc.get("merge_into") or "").strip():
+                return "-> in " + bc["merge_into"]
+
+            if t == "temperature":
+                return "T = %s" % bc["value"]
+
+            if t == "heat_flux":
+
+                h = dict(HEAT_DEFAULTS)
+                h.update(bc.get("heat") or {})
+
+                parts = []
+
+                if h["flux_on"]:
+                    parts.append("flux %s" % h["flux"])
+
+                if h["conv_on"]:
+                    parts.append("h %s" % h["h"])
+
+                if h["rad"] != "None":
+                    parts.append("radiation")
+
+                return " + ".join(parts) or "flux 0"
+
+            return {"smart_heater": "smart heater", "plain": "plain"}.get(
+                t, t)
+
         return "code"
 
     # --------------------------------------------------------
@@ -1362,8 +1758,9 @@ class BoundaryDialog(QtWidgets.QDialog):
         for bc in self.bcs_of(kind):
 
             item = QtWidgets.QListWidgetItem(
-                "%d   %s   [%s]" % (
-                    numbers[bc["name"]], bc["name"], self.summary(bc)
+                "%s   %s   [%s]" % (
+                    numbers.get(bc["name"], "-"), bc["name"],
+                    self.summary(bc)
                 )
             )
             item.setData(QtCore.Qt.UserRole, bc["uid"])
@@ -1451,6 +1848,64 @@ class BoundaryDialog(QtWidgets.QDialog):
 
     # --------------------------------------------------------
 
+    def set_heat_controls(self, p, bc):
+        """Heat options (dict) -> widgets; fills the 'Merge into' list."""
+
+        h = dict(HEAT_DEFAULTS)
+        h.update(bc.get("heat") or {})
+
+        p.h_flux_on.setChecked(bool(h["flux_on"]))
+        p.h_flux.setText(str(h["flux"]))
+        p.h_conv_on.setChecked(bool(h["conv_on"]))
+        p.h_h.setText(str(h["h"]))
+        p.h_text.setText(str(h["text"]))
+        p.h_rad.setCurrentIndex(max(0, p.h_rad.findData(h["rad"])))
+        p.h_rad_text.setText(str(h["rad_text"]))
+        p.h_emis.setText(str(h["emissivity"]))
+        p.h_trans.setText(str(h["transmissivity"]))
+        p.h_rad_bnd.setValue(int(h.get("rad_bnd") or 0))
+        p.h_rad_open.setChecked(bool(h["rad_open"]))
+        p.h_rad_target.setText(str(h["rad_target"]))
+        p.h_radiator.setChecked(bool(h["radiator"]))
+        p.h_sh_temp.setText(str(h["sh_temp"]))
+
+        p.merge.blockSignals(True)
+        p.merge.clear()
+        p.merge.addItem("(none: its own boundary condition)", "")
+
+        for b in self.data["bcs"]:
+
+            if b["name"] != bc["name"] and not b.get("merge_into"):
+                p.merge.addItem("%s  [%s]" % (b["name"], b["kind"]),
+                                b["name"])
+
+        p.merge.setCurrentIndex(
+            max(0, p.merge.findData(bc.get("merge_into") or "")))
+
+        p.merge.blockSignals(False)
+
+    def get_heat_controls(self, p):
+        """Widgets -> heat options (dict)."""
+
+        return {
+            "flux_on": p.h_flux_on.isChecked(),
+            "flux": p.h_flux.text().strip() or "0",
+            "conv_on": p.h_conv_on.isChecked(),
+            "h": p.h_h.text().strip() or "0",
+            "text": p.h_text.text().strip() or "293.15",
+            "rad": p.h_rad.currentData() or "None",
+            "rad_text": p.h_rad_text.text().strip(),
+            "emissivity": p.h_emis.text().strip(),
+            "transmissivity": p.h_trans.text().strip(),
+            "rad_bnd": p.h_rad_bnd.value(),
+            "rad_open": p.h_rad_open.isChecked(),
+            "rad_target": p.h_rad_target.text().strip(),
+            "radiator": p.h_radiator.isChecked(),
+            "sh_temp": p.h_sh_temp.text().strip(),
+        }
+
+    # --------------------------------------------------------
+
     def set_mortar_controls(self, p, opts):
         """Mortar options (dict) -> widgets."""
 
@@ -1531,6 +1986,8 @@ class BoundaryDialog(QtWidgets.QDialog):
             p.plain_a.setChecked(bool(bc.get("plain_a")))
             self.set_mortar_controls(p, bc)
 
+            self.set_heat_controls(p, bc)
+
         p.extra.setPlainText(bc["extra"])
 
         self.loading = False
@@ -1565,6 +2022,10 @@ class BoundaryDialog(QtWidgets.QDialog):
             bc["plain_a"] = p.plain_a.isChecked()
             bc.update(self.get_mortar_controls(p))
 
+            if kind == "heat":
+                bc["heat"] = self.get_heat_controls(p)
+                bc["merge_into"] = p.merge.currentData() or ""
+
         bc["extra"] = p.extra.toPlainText()
 
         return bc
@@ -1579,6 +2040,37 @@ class BoundaryDialog(QtWidgets.QDialog):
         p = self.pages[kind]
 
         t = p.type.currentData()
+
+        # the heat controls
+        is_heat = (kind == "heat")
+
+        p.merge_row.setVisible(is_heat)
+        p.heat_box.setVisible(is_heat and t in ("heat_flux", "smart_heater"))
+
+        flux = is_heat and t == "heat_flux"
+
+        for w in (p.h_flux_row, p.h_conv_row, p.h_text_row, p.h_rad_row,
+                  p.h_rad_open, p.h_radiator):
+            w.setVisible(flux)
+
+        rad = flux and p.h_rad.currentData() != "None"
+
+        for w in (p.h_rad_text_row, p.h_emis_row, p.h_trans_row,
+                  p.h_rad_bnd_row, p.h_rad_target_row):
+            w.setVisible(rad)
+
+        p.h_sh_row.setVisible(is_heat and t == "smart_heater")
+
+        if is_heat:
+
+            p.value_row.setVisible(t == "temperature")
+            p.var_row.setVisible(t == "temperature")
+            p.force.setVisible(False)
+            p.jfix.setVisible(False)
+            p.plain_a.setVisible(False)
+            p.mortar_box.setVisible(False)
+
+            return
 
         if kind == "magnetic":
 
@@ -1635,7 +2127,8 @@ class BoundaryDialog(QtWidgets.QDialog):
         if stored is not None and stored["name"] != bc["name"]:
             numbers[bc["name"]] = numbers.get(stored["name"], 0)
 
-        self.pages[kind].preview.setPlainText(bc_lines(bc, numbers))
+        self.pages[kind].preview.setPlainText(
+            bc_lines(bc, numbers, self.data))
 
     # --------------------------------------------------------
 
@@ -1677,6 +2170,8 @@ class BoundaryDialog(QtWidgets.QDialog):
             for b in self.data["bcs"]:
                 if b["partner"] == old_name:
                     b["partner"] = name
+                if b.get("merge_into") == old_name:
+                    b["merge_into"] = name
 
         self.persist()
 
@@ -1707,8 +2202,9 @@ class BoundaryDialog(QtWidgets.QDialog):
                 bc = self.find(item.data(QtCore.Qt.UserRole))
 
                 if bc is not None:
-                    item.setText("%d   %s   [%s]" % (
-                        numbers[bc["name"]], bc["name"], self.summary(bc)
+                    item.setText("%s   %s   [%s]" % (
+                        numbers.get(bc["name"], "-"), bc["name"],
+                        self.summary(bc)
                     ))
 
             p.list.blockSignals(False)
@@ -1738,6 +2234,7 @@ class BoundaryDialog(QtWidgets.QDialog):
         defaults = {
             "magnetic": "Boundary",
             "electrostatic": "Electrode",
+            "heat": "Heat_BC",
             "code": "BC_code",
         }
 
@@ -1768,6 +2265,8 @@ class BoundaryDialog(QtWidgets.QDialog):
                     "plain_a", "extra") + tuple(MORTAR_DEFAULTS):
             if key in src:
                 bc[key] = src[key]
+
+        bc["heat"] = dict(src.get("heat") or HEAT_DEFAULTS)
 
         # entities are not copied: an entity has one boundary condition
 
@@ -1802,6 +2301,8 @@ class BoundaryDialog(QtWidgets.QDialog):
         for b in self.data["bcs"]:
             if b["partner"] == bc["name"]:
                 b["partner"] = ""
+            if b.get("merge_into") == bc["name"]:
+                b["merge_into"] = ""
 
         self.persist()
 

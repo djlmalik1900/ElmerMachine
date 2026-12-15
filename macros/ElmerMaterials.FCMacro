@@ -8,6 +8,9 @@
 #   * permanent magnets: Br and mur (direction is set later, in the
 #     Body Force of the magnet)
 #   * core loss coefficients (stored for the losses tab)
+#   * heat equation properties (tab Heat): conductivity, capacity, enthalpy,
+#     viscosity, convection velocity, radiation (emissivity ...), each
+#     constant or a table against the temperature
 #   * assignment of materials to Surface entities (ElmerEntities macro)
 #   * one file per material in <project>/materials/, ready to be included
 #     in the sif file, plus materials.json (properties + assignments)
@@ -52,6 +55,69 @@ BEHAVIOURS = ["Linear", "BH curve", "Permanent magnet"]
 # MATERIAL DATA
 # ------------------------------------------------------------
 
+# properties of the heat equation: key, Elmer keyword, label, unit
+HEAT_PROPS = [
+    ("conductivity", "Heat Conductivity", "Heat conductivity k",
+     "W/(m K)"),
+    ("capacity", "Heat Capacity", "Heat capacity cp", "J/(kg K)"),
+    ("enthalpy", "Enthalpy", "Enthalpy (phase change)", "J/kg"),
+    ("viscosity", "Viscosity", "Viscosity (viscous heating)", "Pa s"),
+    ("emissivity", "Emissivity", "Emissivity (radiation)", "0 .. 1"),
+    ("transmissivity", "Transmissivity", "Transmissivity (diffuse gray)",
+     "0 .. 1"),
+    ("absorptivity", "Absorptivity", "Absorptivity (radiosity model)",
+     "0 .. 1"),
+    ("radiator_absorptivity", "Radiator Absorptivity",
+     "Radiator absorptivity (spectral model)", "0 .. 1"),
+]
+
+COMPRESSIBILITY = ["", "Incompressible", "Perfect Gas"]
+
+
+def new_heat(**kw):
+    """
+    Heat properties of a material. Each property: 'value' (a number or an
+    expression, '' = not written) and 'table' ([[T, value], ...]: the
+    property depends on the temperature; the table wins over 'value').
+    """
+
+    h = {key: {"value": "", "table": []} for key, _k, _l, _u in HEAT_PROPS}
+
+    h["velocity"] = ["", "", ""]        # Convection Velocity 1, 2, 3
+    h["compressibility"] = ""
+    h["ref_pressure"] = ""
+    h["heat_ratio"] = ""
+
+    for key, value in kw.items():
+
+        if key in h and isinstance(h[key], dict):
+            h[key]["value"] = str(value)
+        else:
+            h[key] = value
+
+    return h
+
+
+def merge_heat(data):
+    """A complete heat dictionary from a stored (maybe older) one."""
+
+    h = new_heat()
+
+    if isinstance(data, dict):
+
+        for key, value in data.items():
+
+            if key not in h:
+                continue
+
+            if isinstance(h[key], dict) and isinstance(value, dict):
+                h[key].update(value)
+            else:
+                h[key] = value
+
+    return h
+
+
 def new_material(name="NewMaterial", category="Custom",
                  behaviour="Linear", **kw):
 
@@ -71,6 +137,7 @@ def new_material(name="NewMaterial", category="Custom",
         "thickness": 0.0,           # mm
         "stack": 1.0,
         "fmax": 10000.0,            # Hz, end of the loss coefficient tables
+        "heat": new_heat(),         # heat equation properties
     }
 
     d.update(kw)
@@ -91,20 +158,27 @@ EXAMPLE_BH = [
 
 BUILTIN = [
     new_material("Air", "Air", conductivity=0.0, mur=1.0, eps=1.0,
-                 density=1.2),
+                 density=1.2,
+                 heat=new_heat(conductivity=0.026, capacity=1005,
+                               emissivity="")),
     new_material("Copper", "Conductor", conductivity=5.8e7, mur=1.0,
-                 density=8960.0),
+                 density=8960.0,
+                 heat=new_heat(conductivity=400, capacity=385)),
     new_material("Aluminium", "Conductor", conductivity=3.5e7, mur=1.0,
-                 density=2700.0),
+                 density=2700.0,
+                 heat=new_heat(conductivity=237, capacity=897)),
     new_material("Iron_linear", "Iron", conductivity=0.0, mur=2000.0,
-                 density=7650.0),
+                 density=7650.0,
+                 heat=new_heat(conductivity=50, capacity=460)),
     new_material("Iron_BH", "Iron", behaviour="BH curve",
                  conductivity=0.0, density=7650.0, bh=EXAMPLE_BH,
                  kh=0.0, ke=0.0, ka=0.0, alpha=1.0, beta=2.0,
-                 thickness=0.5, stack=0.97),
+                 thickness=0.5, stack=0.97,
+                 heat=new_heat(conductivity=28, capacity=460)),
     new_material("NdFeB", "Magnet", behaviour="Permanent magnet",
                  conductivity=6.25e5, mur=1.05, br=1.2,
-                 density=7500.0),
+                 density=7500.0,
+                 heat=new_heat(conductivity=9, capacity=440)),
 ]
 
 
@@ -227,6 +301,77 @@ def check_bh(pts):
 # SIF TEXT
 # ------------------------------------------------------------
 
+def real_value(text):
+    """'Real 5' for a number, 'Real $ expr' for an expression."""
+
+    t = str(text).strip() or "0"
+
+    try:
+        return "Real " + fmt(float(t.replace(",", ".")))
+    except ValueError:
+        return "Real $ " + t.lstrip("$").strip()
+
+
+def heat_lines(d):
+    """Lines of the heat equation properties (may be empty)."""
+
+    h = merge_heat(d.get("heat"))
+
+    L = []
+
+    for key, keyword, _label, _unit in HEAT_PROPS:
+
+        prop = h[key]
+
+        table = sorted(
+            ([float(p[0]), float(p[1])] for p in prop["table"]
+             if len(p) >= 2),
+            key=lambda t: t[0]
+        )
+
+        if len(table) >= 2:
+
+            L.append("  %s = Variable Temperature" % keyword)
+            L.append("    Real")
+
+            for t, v in table:
+                L.append("      %s %s" % (fmt(t), fmt(v)))
+
+            L.append("    End")
+
+        elif len(table) == 1:
+            L.append("  %s = Real %s" % (keyword, fmt(table[0][1])))
+
+        elif str(prop["value"]).strip():
+            L.append("  %s = %s" % (keyword, real_value(prop["value"])))
+
+    vel = h["velocity"]
+
+    if any(str(v).strip() for v in vel):
+
+        for i, v in enumerate(vel, start=1):
+            L.append("  Convection Velocity %d = %s" % (i, real_value(v)))
+
+    if h["compressibility"]:
+
+        L.append("  Compressibility Model = %s" % h["compressibility"])
+
+        if h["compressibility"] == "Perfect Gas":
+
+            if str(h["ref_pressure"]).strip():
+                L.append("  Reference Pressure = %s"
+                         % real_value(h["ref_pressure"]))
+
+            if str(h["heat_ratio"]).strip():
+                L.append("  Specific Heat Ratio = %s"
+                         % real_value(h["heat_ratio"]))
+
+    if L:
+        L.insert(0, "  ! heat equation (the Density is above)")
+
+    return L
+
+
 def material_text(d):
     """Property lines of an Elmer Material section."""
 
@@ -295,6 +440,8 @@ def material_text(d):
                 fmt(d["thickness"]), fmt(d["stack"])
             )
         )
+
+    L += heat_lines(d)
 
     for line in d["extra"].splitlines():
 
@@ -398,6 +545,14 @@ def apply_dict(obj, d):
 
     obj.BHCurve = bh_to_text(d["bh"])
 
+    if "HeatProperties" not in obj.PropertiesList:
+        obj.addProperty(
+            "App::PropertyString", "HeatProperties", "Elmer",
+            "Heat equation properties (JSON)"
+        )
+
+    obj.HeatProperties = json.dumps(merge_heat(d.get("heat")))
+
     if "Entities" not in obj.PropertiesList:
         obj.addProperty(
             "App::PropertyLinkList", "Entities", "Elmer",
@@ -417,6 +572,11 @@ def object_to_dict(obj):
             d[key] = getattr(obj, pname)
 
     d["bh"] = parse_pairs(getattr(obj, "BHCurve", ""))
+
+    try:
+        d["heat"] = merge_heat(json.loads(getattr(obj, "HeatProperties", "")))
+    except Exception:
+        d["heat"] = new_heat()
 
     return d
 
@@ -617,14 +777,84 @@ class BHPlot(QtWidgets.QWidget):
 # MAIN DIALOG
 # ------------------------------------------------------------
 
+def scrolled(widget):
+    """A page in a scroll area: the window can be made small and the
+    buttons below it stay reachable."""
+
+    area = QtWidgets.QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QtWidgets.QFrame.NoFrame)
+    area.setWidget(widget)
+
+    return area
+
+
+def fit_window(dialog, width, height, min_width=760, min_height=520):
+    """Resizable window that never starts larger than the screen."""
+
+    dialog.setMinimumSize(min_width, min_height)
+
+    try:
+        avail = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        width = min(width, int(avail.width() * 0.95))
+        height = min(height, int(avail.height() * 0.90))
+    except Exception:
+        pass
+
+    dialog.resize(width, height)
+
+
+class HeatTableDialog(QtWidgets.QDialog):
+    """Temperature table of a property: one 'T value' pair per line."""
+
+    def __init__(self, parent, title, unit, pairs):
+
+        super().__init__(parent)
+
+        self.setWindowTitle(title)
+
+        lay = QtWidgets.QVBoxLayout(self)
+
+        lay.addWidget(QtWidgets.QLabel(
+            "%s against the temperature: one pair 'T  value' per line "
+            "(T in the unit of the model, K or degC; value in %s). "
+            "Empty = no table." % (title, unit)
+        ))
+
+        self.edit = QtWidgets.QPlainTextEdit(
+            "\n".join("%s %s" % (fmt(a), fmt(b)) for a, b in pairs))
+        self.edit.setFont(QtGui.QFontDatabase.systemFont(
+            QtGui.QFontDatabase.FixedFont))
+
+        lay.addWidget(self.edit)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        fit_window(self, 420, 360, 320, 260)
+
+    def pairs(self):
+
+        pts = parse_pairs(self.edit.toPlainText())
+
+        pts.sort(key=lambda t: t[0])
+
+        return pts
+
+
 class MaterialDialog(QtWidgets.QDialog):
+
+    PREVIEW_TAB = 5
 
     def __init__(self, parent=None):
 
         super().__init__(parent)
 
         self.setWindowTitle("Elmer Materials")
-        self.setMinimumSize(980, 680)
+        fit_window(self, 1020, 700, 760, 520)
 
         self.loaded_name = None
         self.busy = False
@@ -816,10 +1046,11 @@ class MaterialDialog(QtWidgets.QDialog):
 
         self.tabs = QtWidgets.QTabWidget()
 
-        self.tabs.addTab(self.build_general_tab(), "General")
+        self.tabs.addTab(scrolled(self.build_general_tab()), "General")
         self.tabs.addTab(self.build_bh_tab(), "BH curve")
         self.tabs.addTab(self.build_extra_tab(), "Extra Elmer lines")
-        self.tabs.addTab(self.build_loss_tab(), "Core loss")
+        self.tabs.addTab(scrolled(self.build_loss_tab()), "Core loss")
+        self.tabs.addTab(scrolled(self.build_heat_tab()), "Heat")
         self.tabs.addTab(self.build_preview_tab(), "File preview")
 
         self.tabs.currentChanged.connect(self.on_tab_changed)
@@ -977,6 +1208,154 @@ class MaterialDialog(QtWidgets.QDialog):
 
     # --------------------------------------------------------
 
+    def build_heat_tab(self):
+
+        page = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(page)
+
+        note = QtWidgets.QLabel(
+            "Properties of the heat equation (HeatSolver). Empty = not "
+            "written. A value is a number or an expression ($ ...). "
+            "'T table' makes the property depend on the temperature "
+            "(it replaces the value). The Density is in the General tab."
+        )
+        note.setWordWrap(True)
+
+        grid.addWidget(note, 0, 0, 1, 4)
+
+        self.heat_edits = {}
+        self.heat_tables = {}
+        self.heat_buttons = {}
+
+        r = 1
+
+        for key, _keyword, label, unit in HEAT_PROPS:
+
+            edit = QtWidgets.QLineEdit()
+            edit.setPlaceholderText("not written")
+
+            button = QtWidgets.QPushButton("T table ...")
+            button.clicked.connect(
+                lambda _=False, k=key: self.edit_heat_table(k))
+
+            grid.addWidget(QtWidgets.QLabel(label + ":"), r, 0)
+            grid.addWidget(edit, r, 1)
+            grid.addWidget(QtWidgets.QLabel("[%s]" % unit), r, 2)
+            grid.addWidget(button, r, 3)
+
+            self.heat_edits[key] = edit
+            self.heat_tables[key] = []
+            self.heat_buttons[key] = button
+
+            r += 1
+
+        self.heat_vel = []
+
+        for i in range(3):
+
+            edit = QtWidgets.QLineEdit()
+            edit.setPlaceholderText("not written")
+
+            grid.addWidget(
+                QtWidgets.QLabel("Convection velocity %d:" % (i + 1)), r, 0)
+            grid.addWidget(edit, r, 1)
+            grid.addWidget(QtWidgets.QLabel("[m/s]"), r, 2)
+
+            self.heat_vel.append(edit)
+
+            r += 1
+
+        self.heat_comp = QtWidgets.QComboBox()
+
+        for c in COMPRESSIBILITY:
+            self.heat_comp.addItem(c or "(not written)", c)
+
+        grid.addWidget(QtWidgets.QLabel("Compressibility model:"), r, 0)
+        grid.addWidget(self.heat_comp, r, 1)
+
+        r += 1
+
+        self.heat_pref = QtWidgets.QLineEdit()
+        self.heat_ratio = QtWidgets.QLineEdit()
+
+        grid.addWidget(QtWidgets.QLabel("Reference pressure:"), r, 0)
+        grid.addWidget(self.heat_pref, r, 1)
+        grid.addWidget(QtWidgets.QLabel("[Pa]  (Perfect Gas)"), r, 2)
+
+        r += 1
+
+        grid.addWidget(QtWidgets.QLabel("Specific heat ratio:"), r, 0)
+        grid.addWidget(self.heat_ratio, r, 1)
+        grid.addWidget(QtWidgets.QLabel("(Perfect Gas, default 5/3)"), r, 2)
+
+        r += 1
+
+        grid.setRowStretch(r, 1)
+        grid.setColumnStretch(1, 1)
+
+        return page
+
+    # --------------------------------------------------------
+
+    def edit_heat_table(self, key):
+
+        for k, _kw, label, unit in HEAT_PROPS:
+
+            if k == key:
+                break
+
+        dlg = HeatTableDialog(self, label, unit, self.heat_tables[key])
+
+        if dlg.exec():
+
+            self.heat_tables[key] = dlg.pairs()
+            self.update_heat_buttons()
+
+    def update_heat_buttons(self):
+
+        for key, button in self.heat_buttons.items():
+
+            n = len(self.heat_tables[key])
+
+            button.setText("T table (%d)" % n if n else "T table ...")
+
+    def set_heat(self, heat):
+
+        h = merge_heat(heat)
+
+        for key, _kw, _label, _unit in HEAT_PROPS:
+
+            self.heat_edits[key].setText(str(h[key]["value"]))
+            self.heat_tables[key] = [list(p) for p in h[key]["table"]]
+
+        for i, edit in enumerate(self.heat_vel):
+            edit.setText(str(h["velocity"][i]))
+
+        self.heat_comp.setCurrentIndex(
+            max(0, self.heat_comp.findData(h["compressibility"])))
+        self.heat_pref.setText(str(h["ref_pressure"]))
+        self.heat_ratio.setText(str(h["heat_ratio"]))
+
+        self.update_heat_buttons()
+
+    def get_heat(self):
+
+        h = new_heat()
+
+        for key, _kw, _label, _unit in HEAT_PROPS:
+
+            h[key]["value"] = self.heat_edits[key].text().strip()
+            h[key]["table"] = [list(p) for p in self.heat_tables[key]]
+
+        h["velocity"] = [e.text().strip() for e in self.heat_vel]
+        h["compressibility"] = self.heat_comp.currentData() or ""
+        h["ref_pressure"] = self.heat_pref.text().strip()
+        h["heat_ratio"] = self.heat_ratio.text().strip()
+
+        return h
+
+    # --------------------------------------------------------
+
     def build_preview_tab(self):
 
         page = QtWidgets.QWidget()
@@ -1128,10 +1507,12 @@ class MaterialDialog(QtWidgets.QDialog):
 
         self.set_bh_table(d["bh"])
 
+        self.set_heat(d.get("heat"))
+
         self.update_enabled()
         self.update_magnet_label()
 
-        if self.tabs.currentIndex() == 4:
+        if self.tabs.currentIndex() == self.PREVIEW_TAB:
             self.refresh_preview()
 
     # --------------------------------------------------------
@@ -1162,6 +1543,8 @@ class MaterialDialog(QtWidgets.QDialog):
         d["fmax"] = self.f_fmax.value()
 
         d["bh"] = self.get_bh_points()
+
+        d["heat"] = self.get_heat()
 
         return d
 
@@ -1239,7 +1622,7 @@ class MaterialDialog(QtWidgets.QDialog):
 
     def on_tab_changed(self, index):
 
-        if index == 4:
+        if index == self.PREVIEW_TAB:
             self.refresh_preview()
 
     # --------------------------------------------------------
